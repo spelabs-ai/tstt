@@ -1,16 +1,20 @@
-# Deploys web/ to GitHub Pages (https://tstt.spelabs.ai/ and https://spelabs-ai.github.io/tstt/) along with the Tiny
-# model and the chunked Accurate model (<= 24 MiB chunks + SHA-256 manifest, converted from NVIDIA's CC-BY-4.0 checkpoints).
+# Deploys web/ to GitHub Pages (https://<user>.github.io/tstt/) with updated WebAssembly builds
+# (including dynamic token whitelist exports) plus the Multilingual (10 langs), Tiny, and Accurate models
+# (chunked <= 24 MiB + SHA-256 manifest, converted from NVIDIA's CC-BY-4.0 checkpoints).
 #
+# Copy this file to `.github/workflows/pages.yml` (requires GitHub `workflow` permission).
 # In repository Settings -> Pages, set Source to "GitHub Actions".
-# Skipped automatically on push while the repository is private (free orgs require a public repo for Pages);
-# trigger manually via Actions -> pages -> Run workflow once Pages is enabled.
+# If deploying from a non-default branch, allow `feat/multilingual-whitelist` in Settings -> Environments -> github-pages.
 name: pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/multilingual-whitelist]
     paths:
+      - "src/**"
+      - "wasm/**"
       - "web/**"
+      - "patches/**"
       - "tools/convert.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -33,6 +37,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Apply live token-mask C99 patch (if not yet applied)
+        run: |
+          if [ -f patches/live-token-mask.patch ] && git apply --check patches/live-token-mask.patch 2>/dev/null; then
+            git apply patches/live-token-mask.patch
+          fi
+      - name: Build updated WebAssembly libraries (wasi-sdk-25)
+        run: |
+          curl -fL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz \
+            -o /tmp/wasi-sdk.tar.gz
+          tar -xzf /tmp/wasi-sdk.tar.gz -C /tmp
+          WASI=$(find /tmp -maxdepth 1 -type d -name 'wasi-sdk-*' | head -n 1)
+          RT=$(find "$WASI/lib/clang" -name 'libclang_rt.builtins*.a' ! -path '*threads*' 2>/dev/null | head -n 1 || true)
+          RT_MT=$(find "$WASI/lib/clang" -name 'libclang_rt.builtins*.a' -path '*threads*' 2>/dev/null | head -n 1 || true)
+          CC="$WASI/bin/clang" \
+          WASM_LD="$WASI/bin/wasm-ld" \
+          WASI_SYSROOT="$WASI/share/wasi-sysroot" \
+          WASI_RT="${RT:-}" \
+          WASI_RT_MT="${RT_MT:-}" \
+          sh wasm/build.sh
       - name: Converter dependencies (CPU-only torch)
         run: pip install numpy pyyaml torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Assemble static site
@@ -43,12 +66,23 @@ jobs:
           touch _site/.nojekyll
       - name: Convert NVIDIA checkpoints for in-browser inference
         run: |
-          mkdir -p /tmp/models/tiny /tmp/models/accurate
+          mkdir -p /tmp/models/multi /tmp/models/tiny /tmp/models/accurate
+
+          # 1. Multilingual FastConformer (10 languages: by, de, en, es, it, ru, ua, fr, hr, pl)
+          curl -fL \
+            "https://api.ngc.nvidia.com/v2/models/nvidia/nemo/stt_multilingual_fastconformer_hybrid_large_pc/versions/1.21.0/files/stt_multilingual_fastconformer_hybrid_large_pc.nemo" \
+            -o /tmp/models/multi.nemo
+          tar -xf /tmp/models/multi.nemo -C /tmp/models/multi
+          python tools/convert.py /tmp/models/multi /tmp/multi.q8.tstt --quant q8 --fold-ln
+          python web/tools/split_model.py /tmp/multi.q8.tstt _site/models
+
+          # 2. Tiny English
           curl -fL https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
             -o /tmp/models/tiny.nemo
           tar -xf /tmp/models/tiny.nemo -C /tmp/models/tiny
           python tools/convert.py /tmp/models/tiny _site/models/ctc_small.q8.tstt --quant q8 --fold-ln
 
+          # 3. Accurate English
           curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
             -o /tmp/models/accurate.nemo
           tar -xf /tmp/models/accurate.nemo -C /tmp/models/accurate
@@ -59,23 +93,25 @@ jobs:
           tstt models: attribution and licence
           ====================================
 
-          ctc_small.q8.tstt and accurate.q8.tstt.* are converted (int8-quantized) versions of NVIDIA's NeMo speech
-          recognition checkpoints. The models are NVIDIA's work; tstt only converts and runs them.
+          multi.q8.tstt.*, ctc_small.q8.tstt, and accurate.q8.tstt.* are converted (int8-quantized) versions of
+          NVIDIA's NeMo speech recognition checkpoints. The models are NVIDIA's work; tstt only converts and runs them.
 
+            multi.q8.tstt.*     nvidia/nemo/stt_multilingual_fastconformer_hybrid_large_pc (v1.21.0)
+                                https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/stt_multilingual_fastconformer_hybrid_large_pc
             ctc_small.q8.tstt   nvidia/stt_en_conformer_ctc_small
                                 https://huggingface.co/nvidia/stt_en_conformer_ctc_small
             accurate.q8.tstt.*  nvidia/parakeet-tdt_ctc-110m
                                 https://huggingface.co/nvidia/parakeet-tdt_ctc-110m
 
-          Both checkpoints are published by NVIDIA under the Creative Commons Attribution 4.0 International licence
+          All checkpoints are published by NVIDIA under the Creative Commons Attribution 4.0 International licence
           (CC-BY-4.0), https://creativecommons.org/licenses/by/4.0/ , as stated on their model cards.
 
           Changes made: the weights were converted to the .tstt format with tools/convert.py of
           https://github.com/spelabs-ai/tstt (layer norms folded into the following linear layers, weights quantized
-          to int8 per output channel; accurate.q8.tstt split into <= 24 MiB chunks with web/tools/split_model.py).
+          to int8 per output channel; large models split into <= 24 MiB chunks with web/tools/split_model.py).
           NVIDIA does not endorse tstt.
           EOF
-          ls -lh _site/ _site/models/
+          ls -lh _site/ _site/models/ _site/wasm/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

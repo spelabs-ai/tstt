@@ -195,6 +195,25 @@ export class TsttWasm {
   // Number of threads in use (1 for the single-threaded builds).
   threads() { return this.model ? this.x.tstt_get_threads(this.model) : 1; }
 
+  // Vocabulary size of the loaded model (0 if unloaded or older WASM build).
+  vocabSize() {
+    return this.model && this.x.tstt_vocab_size ? this.x.tstt_vocab_size(this.model) : 0;
+  }
+
+  // Dynamic token whitelist: Uint8Array of length vocabSize() (1 = allowed, 0 = suppressed), or null to clear.
+  setTokenMask(mask) {
+    if (!this.model || !this.x.tstt_set_token_mask) return false;
+    if (!mask || !mask.length) return this.x.tstt_set_token_mask(this.model, 0, 0) === 0;
+    const ptr = this.x.malloc(mask.length);
+    if (!ptr) return false;
+    try {
+      new Uint8Array(this._mem(), ptr, mask.length).set(mask);
+      return this.x.tstt_set_token_mask(this.model, ptr, mask.length) === 0;
+    } finally {
+      this.x.free(ptr);
+    }
+  }
+
   // Load, then start the thread workers (async) and tstt_set_threads(opts.threads).
   async loadAsync(bytes, flags = 0) {
     this.load(bytes, flags);

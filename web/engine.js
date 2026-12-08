@@ -16,12 +16,28 @@ import { pickVariant, canThread } from "./tstt-wasm.js";
 // chunked model: a manifest written by web/tools/split_model.py, listing chunks (each under the 25-100 MB per-file
 // limits of static hosts) with their SHA-256. `bytes` is shown before the download starts. `live` overrides the live
 // decoding settings (engine-worker.js DEFAULTS). ?model=tiny|accurate picks one, ?model=URL loads another file.
+export const MULTILINGUAL_LANGS = [
+  { code: "es", label: "ES", name: "Spanish" },
+  { code: "en", label: "EN", name: "English" },
+  { code: "fr", label: "FR", name: "French" },
+  { code: "de", label: "DE", name: "German" },
+  { code: "it", label: "IT", name: "Italian" },
+  { code: "pl", label: "PL", name: "Polish" },
+  { code: "ru", label: "RU", name: "Russian" },
+  { code: "ua", label: "UA", name: "Ukrainian" },
+  { code: "hr", label: "HR", name: "Croatian" },
+  { code: "by", label: "BY", name: "Belarusian" },
+];
+export const DEFAULT_LANGS = ["es", "en"];
+
 export const MODELS = {
-  tiny: { id: "tiny", label: "Tiny", note: "fastest", url: "models/ctc_small.q8.tstt", bytes: 13939686 },
-  accurate: { id: "accurate", label: "Accurate", note: "best", url: "models/accurate.q8.tstt.json", bytes: 116518407,
+  multi: { id: "multi", label: "Multilingual", note: "10 langs", url: "models/multi.q8.tstt.json", bytes: 111630000,
+    flags: 0, live: { max_seg_s: 20 }, multilingual: true },
+  tiny: { id: "tiny", label: "Tiny", note: "EN · fastest", url: "models/ctc_small.q8.tstt", bytes: 13939686 },
+  accurate: { id: "accurate", label: "Accurate", note: "EN · best", url: "models/accurate.q8.tstt.json", bytes: 116518407,
     flags: 0, live: { max_seg_s: 20 } },
 };
-export const DEFAULT_MODEL = "tiny";
+export const DEFAULT_MODEL = "multi";
 const CACHE_NAME = "tstt-models-v1";
 export const DEFAULT_PORT = 8765;
 
@@ -41,11 +57,12 @@ class Emitter {
 }
 
 export class BrowserEngine extends Emitter {
-  constructor({ model, modelUrl, variant, threads } = {}) {
+  constructor({ model, modelUrl, variant, threads, langs } = {}) {
     super();
     this.kind = "browser";
     this.variant = variant || pickVariant();
     this.threads = threads || defaultThreads();
+    this.langs = Array.isArray(langs) && langs.length ? [...langs] : [...DEFAULT_LANGS];
     this.models = Object.fromEntries(Object.entries(MODELS).map(([k, v]) => [k, { ...v }]));
     if (modelUrl) this.models.custom = { id: "custom", label: modelUrl.split("/").pop(), note: "", url: modelUrl, bytes: 0 };
     this.setModel(modelUrl ? "custom" : (model in this.models ? model : DEFAULT_MODEL));
@@ -59,6 +76,11 @@ export class BrowserEngine extends Emitter {
   get label() { return this.spec.label + " model"; }
   url(id = this.modelId) { return new URL(this.models[id].url, document.baseURI).href; }
   setModel(id) { if (this.models[id]) this.modelId = id; return this.modelId; }
+  setLangs(langs) {
+    this.langs = Array.isArray(langs) && langs.length ? [...langs] : [...DEFAULT_LANGS];
+    if (this.worker) this.worker.postMessage({ type: "set-langs", langs: this.langs });
+    return this.langs;
+  }
   isLoaded() { return !!(this.info && this.info.id === this.modelId); }
 
   _worker() {
@@ -102,6 +124,7 @@ export class BrowserEngine extends Emitter {
     });
     const v = this.variant;
     w.postMessage({ type: "load", seq, variant: v, threads: this.threads, cacheName: CACHE_NAME,
+      langs: this.langs,
       wasmUrls: { st: new URL(`wasm/tstt-lib-${v}.wasm`, import.meta.url).href,
         mt: new URL(`wasm/tstt-lib-${v}-mt.wasm`, import.meta.url).href },
       model: { id: spec.id, url: this.url(), bytes: spec.bytes, flags: spec.flags || 0, live: spec.live || {} } });

@@ -22,8 +22,8 @@ B=$(command -v brew >/dev/null 2>&1 && brew --prefix || echo /opt/homebrew)
 CC=${CC:-$B/opt/llvm@22/bin/clang}
 LD=${WASM_LD:-$B/opt/lld@22/bin/wasm-ld}
 SYSROOT=${WASI_SYSROOT:-$B/opt/wasi-libc/share/wasi-sysroot}
-RT=${WASI_RT:-$B/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a}
-RT_MT=${WASI_RT_MT:-$B/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1-threads/libclang_rt.builtins.a}
+RT=${WASI_RT-$B/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a}
+RT_MT=${WASI_RT_MT-$B/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1-threads/libclang_rt.builtins.a}
 # -ffp-contract=off: with relaxed SIMD enabled, LLVM may lower a contracted a*b+c to f32x4.relaxed_madd, which is
 # fused on some hosts and not on others; off keeps every float result identical on every engine and CPU.
 F="--target=wasm32-wasip1 --sysroot=$SYSROOT -O2 -std=c99 -ffp-contract=off -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-function -DTSTT_NO_THREADS"
@@ -32,7 +32,7 @@ SRC="src/frontend.c src/model.c src/wav.c src/dispatch.c src/threads.c"
 O=build/wasm
 mkdir -p $O web/wasm
 # library exports: the public API used by web/tstt-wasm.js, plus malloc/free for the buffers it passes in
-EXPORTS="malloc free tstt_load_from_memory_ex tstt_free tstt_transcribe tstt_info tstt_session_bytes tstt_set_threads tstt_get_threads"
+EXPORTS="malloc free tstt_load_from_memory_ex tstt_free tstt_transcribe tstt_info tstt_session_bytes tstt_set_threads tstt_get_threads tstt_vocab_size tstt_set_token_mask"
 LX="-mexec-model=reactor -Wl,--strip-all"
 for e in $EXPORTS; do LX="$LX -Wl,--export=$e"; done
 for v in simd128 relaxed; do

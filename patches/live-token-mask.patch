@@ -1,0 +1,126 @@
+diff --git a/src/model.c b/src/model.c
+index 502ad62..f53fc3e 100644
+--- a/src/model.c
++++ b/src/model.c
+@@ -125,6 +125,7 @@ struct tstt_state {
+     uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
+     size_t arena_cap;
+     int arena_ext;
++    uint8_t *tok_mask; /* optional live vocab whitelist (m->n_vocab bytes, non-zero = allowed; NULL = all allowed) */
+ };
+ 
+ /* Tiny stdio-free tensor name builder (avoids pulling printf_core when TSTT_NO_STDIO is set). */
+@@ -653,6 +654,7 @@ void tstt_state_free(tstt_state *st) {
+     free(st->pc_q);
+     free(st->pc_s);
+     free(st->pc_sum);
++    free(st->tok_mask);
+     free(st);
+ }
+ int tstt_state_set_arena(tstt_state *st, void *buf, size_t cap) {
+@@ -707,6 +709,24 @@ void tstt_free(tstt_model *m) {
+ 
+ int tstt_set_threads(tstt_model *m, int n) { return m ? tstt_state_set_threads(m->def, n) : -1; }
+ int tstt_get_threads(const tstt_model *m) { return m ? tstt_state_get_threads(m->def) : 0; }
++int tstt_vocab_size(const tstt_model *m) { return m ? m->n_vocab : 0; }
++int tstt_state_set_token_mask(tstt_state *st, const uint8_t *mask, int n_vocab) {
++    if (!st || !st->m) return -1;
++    if (!mask || n_vocab == 0) {
++        free(st->tok_mask);
++        st->tok_mask = NULL;
++        return 0;
++    }
++    if (n_vocab != st->m->n_vocab) return -1;
++    uint8_t *copy = st->tok_mask ? st->tok_mask : (uint8_t *)malloc((size_t)n_vocab);
++    if (!copy) return -1;
++    memcpy(copy, mask, (size_t)n_vocab);
++    st->tok_mask = copy;
++    return 0;
++}
++int tstt_set_token_mask(tstt_model *m, const uint8_t *mask, int n_vocab) {
++    return m ? tstt_state_set_token_mask(m->def, mask, n_vocab) : -1;
++}
+ void tstt_session_bytes(const tstt_model *m, size_t *arena, size_t *pos_cache, int *pos_cache_frames) {
+     tstt_state_bytes(m ? m->def : NULL, arena, pos_cache, pos_cache_frames);
+ }
+@@ -1138,13 +1158,19 @@ static void put_piece(const char *pc, char *out, size_t out_cap, size_t *n) {
+ }
+ 
+ /* CTC greedy step: argmax per frame, collapse repeats, drop blanks (index V - 1). */
+-static void ctc_greedy_step(const tstt_model *m, const float *logits, int T, int *prev, char *out, size_t out_cap, size_t *n) {
++static void ctc_greedy_step(const tstt_model *m, const tstt_state *st, const float *logits, int T, int *prev, char *out, size_t out_cap, size_t *n) {
+     const int V = m->n_vocab + 1;
++    const uint8_t *mask = st->tok_mask;
+     int p = *prev;
+     for (int t = 0; t < T; t++) {
+         const float *r = logits + (size_t)t * V;
+-        int best = 0;
+-        for (int c = 1; c < V; c++) if (r[c] > r[best]) best = c;
++        int best = V - 1; /* blank is always eligible */
++        if (mask) {
++            for (int c = 0; c < V - 1; c++) if (mask[c] && r[c] > r[best]) best = c;
++        } else {
++            best = 0;
++            for (int c = 1; c < V; c++) if (r[c] > r[best]) best = c;
++        }
+         if (best != p && best != V - 1) put_piece(m->vocab[best], out, out_cap, n);
+         p = best;
+     }
+@@ -1221,8 +1247,13 @@ static size_t tdt_greedy(const tstt_model *m, tstt_state *st, const float *x, in
+ #ifdef TDT_STATS
+             nused++;
+ #endif
+-            int k = 0, di = 0;
+-            for (int i = 1; i <= V; i++) if (l[i] > l[k]) k = i;
++            int k = V, di = 0;
++            if (st->tok_mask) {
++                for (int i = 0; i < V; i++) if (st->tok_mask[i] && l[i] > l[k]) k = i;
++            } else {
++                k = 0;
++                for (int i = 1; i <= V; i++) if (l[i] > l[k]) k = i;
++            }
+             for (int i = 1; i < nd; i++) if (l[V + 1 + i] > l[V + 1 + di]) di = i;
+             const int dur = m->dur[di];
+             if (k == V) { t += dur > 0 ? dur : 1; nsym = 0; continue; }
+@@ -1460,12 +1491,12 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
+         if (want_dump) {
+             linear(st, &m->dec, x, T, logits);
+             dump(m, "logits", logits, (size_t)T * V);
+-            if (!st->err) ctc_greedy_step(m, logits, T, &prev, out, out_cap, &n);
++            if (!st->err) ctc_greedy_step(m, st, logits, T, &prev, out, out_cap, &n);
+         } else {
+             for (int t0 = 0; t0 < T && !st->err; t0 += CTC_STRIP) {
+                 const int nt = T - t0 < CTC_STRIP ? T - t0 : CTC_STRIP;
+                 linear(st, &m->dec, x + (size_t)t0 * d, nt, logits);
+-                if (!st->err) ctc_greedy_step(m, logits, nt, &prev, out, out_cap, &n);
++                if (!st->err) ctc_greedy_step(m, st, logits, nt, &prev, out, out_cap, &n);
+             }
+         }
+         PE(8);
+@@ -1589,6 +1620,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
+         for (int i = 1; i < nw; i++) {
+             states[i] = tstt_state_new(m);
+             if (!states[i]) { err = 1; break; }
++            if (def->tok_mask && tstt_state_set_token_mask(states[i], def->tok_mask, m->n_vocab) != 0) { err = 1; break; }
+         }
+         if (!err) {
+             chunk_job_t job = {m, audio, spans, states, texts};
+diff --git a/src/tstt.h b/src/tstt.h
+index 6cf12f6..bdb5f8f 100644
+--- a/src/tstt.h
++++ b/src/tstt.h
+@@ -80,6 +80,14 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
+ int tstt_set_threads(tstt_model *m, int n);
+ int tstt_get_threads(const tstt_model *m);
+ 
++/* Dynamic token whitelist for multilingual models (e.g. NeMo AggregateTokenizer blocks).
++ * `mask` has `n_vocab` bytes (non-zero = allowed, 0 = suppressed; CTC/TDT blank is always allowed).
++ * Pass NULL (or n_vocab == 0) to clear the filter and allow all tokens. Applied live on the next decode call
++ * without reloading the model. Returns 0 on success, -1 on invalid arguments or OOM. */
++int tstt_vocab_size(const tstt_model *m);
++int tstt_state_set_token_mask(tstt_state *st, const uint8_t *mask, int n_vocab);
++int tstt_set_token_mask(tstt_model *m, const uint8_t *mask, int n_vocab);
++
+ /* Debug: if set, intermediate activations are written as raw float32 files into this directory
+  * (mel.f32 [T][80], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */
+ void tstt_set_dump_dir(tstt_model *m, const char *dir);

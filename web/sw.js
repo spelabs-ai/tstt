@@ -5,7 +5,7 @@
 // 2. Cross-origin isolation: adds COOP/COEP to the page's own responses (GitHub Pages cannot set headers), so the
 //    page gets SharedArrayBuffer and the threaded WASM engine can run. The page loads nothing from other origins,
 //    so "require-corp" blocks nothing. app.js reloads once when this worker first takes control.
-const SHELL = "tstt-shell-v3";
+const SHELL = "tstt-shell-v4";
 const COI = { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp",
   "Cross-Origin-Resource-Policy": "same-origin" };
 self.addEventListener("install", () => self.skipWaiting());

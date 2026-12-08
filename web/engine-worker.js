@@ -32,8 +32,31 @@ let seg = null, jobs = [], live = false, stopping = false, timer = null, abort =
 let segIndex = 0, nFinal = 0, lastT = 0, lastVersion = -1, lastPartialMs = 0;
 const DEFAULTS = { interval_ms: 250, silence_ms: 700, max_seg_s: 20, partial_gap: 0, adaptive_max_seg: true,
   max_seg_decode_ms: 1000, min_seg_s: 8 };
+const LANG_BLOCKS = {
+  by: [0, 256], de: [256, 512], en: [512, 768], es: [768, 1024], it: [1024, 1280],
+  ru: [1280, 1536], ua: [1536, 1792], fr: [1792, 2048], hr: [2048, 2304], pl: [2304, 2560],
+};
 let speedEma = 0; // audio seconds per decode second
-let cfg = { ...DEFAULTS }, modelLive = {};
+let cfg = { ...DEFAULTS }, modelLive = {}, pendingLangs = null;
+
+function applyLangs(langs) {
+  pendingLangs = Array.isArray(langs) ? langs : null;
+  if (!eng || !eng.model) return;
+  const nVocab = eng.vocabSize();
+  if (nVocab !== 2560 || !pendingLangs || !pendingLangs.length || pendingLangs.length >= 10) {
+    eng.setTokenMask(null);
+    return;
+  }
+  const mask = new Uint8Array(nVocab);
+  let any = false;
+  for (const code of pendingLangs) {
+    const span = LANG_BLOCKS[String(code || "").toLowerCase()];
+    if (!span) continue;
+    mask.fill(1, span[0], span[1]);
+    any = true;
+  }
+  eng.setTokenMask(any ? mask : null);
+}
 
 const post = (m) => self.postMessage(m);
 const now = () => performance.now();
@@ -198,6 +221,7 @@ async function load(m) {
     modelName = m.model.url.split("/").pop().replace(/\.json$/, "");
     modelId = m.model.id || modelName;
     modelLive = m.model.live || {};
+    applyLangs(m.langs !== undefined ? m.langs : pendingLangs);
     post({ type: "loaded", seq: m.seq, id: modelId, info: r.info, load_ms: round1(loadMs), variant: engVariant,
       threads: engThreads, cached: r.cached, partly_cached: r.partlyCached, bytes: r.bytes, memory: eng.memory_bytes() });
   } catch (err) {
@@ -274,6 +298,7 @@ self.onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === "load") await load(m);
+    else if (m.type === "set-langs") applyLangs(m.langs);
     else if (m.type === "cancel") { if (abort) abort.abort(); }
     else if (m.type === "memory") post({ type: "memory", ...(eng ? eng.memory_bytes() : {}) });
     else if (m.type === "start") {

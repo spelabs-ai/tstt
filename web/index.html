@@ -14,8 +14,8 @@
 </head>
 <body class="booting">
 <header>
-  <a class="brand" href="https://github.com/spelabs-ai/tstt" aria-label="SPE Labs tstt on GitHub">
-    <img src="assets/spe-labs.png" alt="SPE Labs" width="88" height="18"><span>tstt</span>
+  <a class="brand" href="https://github.com/morpux/tstt/tree/feat/multilingual-whitelist" aria-label="tstt Multilingual on GitHub">
+    <img src="assets/spe-labs.png" alt="SPE Labs" width="88" height="18"><span>tstt · multi</span>
   </a>
   <div class="hdr-right">
     <button id="bench-toggle" class="pill-btn" aria-expanded="true" aria-controls="bench" title="Show or hide benchmarks">
@@ -34,8 +34,23 @@
   <div id="stage">
     <canvas id="gl" aria-hidden="true"></canvas>
     <div id="models" class="seg mini" role="radiogroup" aria-label="Model">
-      <button role="radio" aria-checked="true" data-model="tiny" title="Tiny model: 14 MB download, fastest">Tiny <small>14 MB · fastest</small></button>
-      <button role="radio" aria-checked="false" data-model="accurate" title="Accurate model: 117 MB download, best accuracy">Accurate <small>117 MB · best</small></button>
+      <button role="radio" aria-checked="true" data-model="multi" title="Multilingual FastConformer: 112 MB download, 10 languages with live whitelist">Multilingual <small>112 MB · 10 langs</small></button>
+      <button role="radio" aria-checked="false" data-model="tiny" title="Tiny English model: 14 MB download, fastest">Tiny <small>14 MB · EN</small></button>
+      <button role="radio" aria-checked="false" data-model="accurate" title="Accurate English model: 117 MB download, best English accuracy">Accurate <small>117 MB · EN</small></button>
+    </div>
+    <div id="langs" class="lang-bar" role="group" aria-label="Live language whitelist">
+      <span class="lang-lbl" title="Tokens outside the selected languages are suppressed live in C99">Whitelist</span>
+      <button type="button" data-lang="es" aria-pressed="true" title="Spanish">ES</button>
+      <button type="button" data-lang="en" aria-pressed="true" title="English">EN</button>
+      <button type="button" data-lang="fr" aria-pressed="false" title="French">FR</button>
+      <button type="button" data-lang="de" aria-pressed="false" title="German">DE</button>
+      <button type="button" data-lang="it" aria-pressed="false" title="Italian">IT</button>
+      <button type="button" data-lang="pl" aria-pressed="false" title="Polish">PL</button>
+      <button type="button" data-lang="ru" aria-pressed="false" title="Russian">RU</button>
+      <button type="button" data-lang="ua" aria-pressed="false" title="Ukrainian">UA</button>
+      <button type="button" data-lang="hr" aria-pressed="false" title="Croatian">HR</button>
+      <button type="button" data-lang="by" aria-pressed="false" title="Belarusian">BY</button>
+      <button type="button" data-lang="all" aria-pressed="false" title="Allow all 10 languages">All</button>
     </div>
     <button id="cube" aria-label="Start listening"></button>
     <div id="setup" hidden>
@@ -100,7 +115,7 @@
       </div>
 
       <div class="b-live">
-        <div class="b-ghead"><span>This device</span><span id="bench-model-tag" class="b-tag">Tiny · 14 MB</span></div>
+        <div class="b-ghead"><span>This device</span><span id="bench-model-tag" class="b-tag">Multilingual · 112 MB</span></div>
         <div id="bench-metrics" class="b-metrics" hidden>
           <div class="b-stat"><strong id="bench-x">—</strong><span id="bench-x-lbl">real time</span></div>
           <div class="b-stat"><strong id="bench-ms">—</strong><span id="bench-ms-lbl">decode</span></div>

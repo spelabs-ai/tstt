@@ -1,7 +1,7 @@
 // tstt web app: one page, one cube. Idle: the cube replays a recorded demo. Tap: listen and transcribe, with the
 // engine either in this browser (WebAssembly worker) or in the local app on 127.0.0.1. Same UI for both.
 import { Cube } from "./cube.js";
-import { BrowserEngine, LocalEngine, Mic, micError, loopbackPermission, MODELS, DEFAULT_MODEL, DEFAULT_PORT, defaultThreads } from "./engine.js";
+import { BrowserEngine, LocalEngine, Mic, micError, loopbackPermission, MODELS, MULTILINGUAL_LANGS, DEFAULT_LANGS, DEFAULT_MODEL, DEFAULT_PORT, defaultThreads } from "./engine.js";
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -12,6 +12,7 @@ const SR = 16000;
 const ui = { cube: $("cube"), setup: $("setup"), lines: $("lines"), hint: $("hint"), copy: $("copy"), sound: $("sound"),
   status: $("status"), copyCmd: $("copy-cmd"), waiting: $("waiting"), tabs: [$("tab-browser"), $("tab-local")],
   cancel: $("cancel"), models: [...document.querySelectorAll("#models button")],
+  langsWrap: $("langs"), langBtns: [...document.querySelectorAll("#langs button")],
   bench: $("bench"), benchToggle: $("bench-toggle"), benchClose: $("bench-close"), benchBackdrop: $("bench-backdrop"),
   benchBadge: $("bench-badge"), benchModelTag: $("bench-model-tag"), benchMetrics: $("bench-metrics"),
   benchX: $("bench-x"), benchXLbl: $("bench-x-lbl"), benchMs: $("bench-ms"), benchMsLbl: $("bench-ms-lbl"),
@@ -24,14 +25,26 @@ const st = { mode: "browser", state: "boot", finals: [], partial: "", lastFinalS
 window.tsttWeb = st; // for the automated tests (web/tests/test_web.py)
 const log = (ev) => { st.events.push(Object.assign({ t: performance.now() }, ev)); if (st.events.length > 4000) st.events.splice(0, 1000); };
 
-// model: ?model=tiny|accurate (or a URL), else the last choice, else Tiny
+// model: ?model=multi|tiny|accurate (or a URL), else the last choice, else Multilingual
 const modelParam = params.get("model");
 let savedModel = null;
 try { savedModel = localStorage.getItem("tstt-model"); } catch (_) {}
+const VALID_LANGS = new Set(MULTILINGUAL_LANGS.map((l) => l.code));
+function parseLangs(raw) {
+  if (!raw) return null;
+  if (raw === "all") return MULTILINGUAL_LANGS.map((l) => l.code);
+  const arr = (Array.isArray(raw) ? raw : String(raw).split(","))
+    .map((s) => s.trim().toLowerCase()).filter((c) => VALID_LANGS.has(c));
+  return arr.length ? [...new Set(arr)] : null;
+}
+let savedLangs = null;
+try { savedLangs = parseLangs(JSON.parse(localStorage.getItem("tstt-langs") || "null")); } catch (_) {}
+const initialLangs = parseLangs(params.get("langs")) || savedLangs || [...DEFAULT_LANGS];
+
 const engines = {
   browser: new BrowserEngine({ model: modelParam in MODELS ? modelParam : savedModel || DEFAULT_MODEL,
     modelUrl: modelParam && !(modelParam in MODELS) ? modelParam : undefined, variant: params.get("variant") || undefined,
-    threads: defaultThreads(params.get("threads")) }),
+    threads: defaultThreads(params.get("threads")), langs: initialLangs }),
   local: new LocalEngine({ port }),
 };
 const eng = () => engines[st.mode];
@@ -82,6 +95,10 @@ function status() {
     parts.push("on this device", "0 bytes of audio sent");
     if (spd) parts.push(`<span class="spd">${spd}</span>`);
     parts.push(b.isLoaded() || cachedModel || !b.spec.bytes ? b.label : `${b.label} (${mb(b.spec.bytes)})`);
+    if (b.spec.multilingual) {
+      const ls = b.langs || [];
+      parts.push(ls.length >= MULTILINGUAL_LANGS.length ? "10 langs" : ls.map((c) => c.toUpperCase()).join("+"));
+    }
     if (b.isLoaded() && b.info.threads > 1) parts.push(`${b.info.threads} threads`);
   } else {
     parts.push(`local app · 127.0.0.1:${port}`, "audio stays on this computer");
@@ -296,10 +313,44 @@ function metered() {
   const c = navigator.connection;
   return !!(c && (c.saveData || c.type === "cellular" || /(^|-)2g|3g/.test(c.effectiveType || "")));
 }
+function renderLangs() {
+  if (!ui.langsWrap) return;
+  const b = engines.browser;
+  ui.langsWrap.hidden = !b.spec.multilingual;
+  const active = new Set(b.langs || []);
+  const isAll = active.size >= MULTILINGUAL_LANGS.length;
+  for (const btn of ui.langBtns) {
+    const code = btn.dataset.lang;
+    btn.setAttribute("aria-pressed", String(code === "all" ? isAll : (!isAll && active.has(code))));
+  }
+}
+function setLangs(next) {
+  const b = engines.browser;
+  const clean = parseLangs(next) || [...DEFAULT_LANGS];
+  b.setLangs(clean);
+  try { localStorage.setItem("tstt-langs", JSON.stringify(clean)); } catch (_) {}
+  renderLangs();
+  status();
+}
+for (const btn of ui.langBtns) {
+  btn.onclick = () => {
+    const code = btn.dataset.lang;
+    if (code === "all") { setLangs(MULTILINGUAL_LANGS.map((l) => l.code)); return; }
+    const b = engines.browser;
+    const isAll = b.langs.length >= MULTILINGUAL_LANGS.length;
+    if (isAll) { setLangs([code]); return; }
+    const cur = new Set(b.langs);
+    if (cur.has(code)) { if (cur.size > 1) cur.delete(code); }
+    else cur.add(code);
+    setLangs([...cur]);
+  };
+}
+
 async function setModel(id, user = false) {
   const b = engines.browser;
   b.setModel(id);
   for (const x of ui.models) x.setAttribute("aria-checked", String(x.dataset.model === b.modelId));
+  renderLangs();
   if (user) { try { localStorage.setItem("tstt-model", b.modelId); } catch (_) {} }
   st.audioSec = st.decodeSec = 0;
   cachedModel = b.isLoaded() || await b.isCached();
@@ -312,7 +363,11 @@ async function setModel(id, user = false) {
 for (const x of ui.models) {
   x.onclick = () => { if (!x.disabled) setModel(x.dataset.model, true); };
   x.onkeydown = (e) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft") { const o = ui.models.find((y) => y !== x); o.focus(); o.click(); }
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      const idx = ui.models.indexOf(x);
+      const next = ui.models[(idx + (e.key === "ArrowRight" ? 1 : ui.models.length - 1)) % ui.models.length];
+      next.focus(); next.click();
+    }
   };
 }
 ui.cancel.onclick = () => engines.browser.cancel();
@@ -583,7 +638,7 @@ st.transcribeSamples = async (samples, { chunk = 800 } = {}) => {
   e.start({ adaptive_max_seg: false }); // the same segments on every run and machine (compared byte for byte)
   for (let i = 0; i < samples.length; i += chunk) e.pushAudio(Float32Array.from(samples.subarray(i, i + chunk)));
   const stopped = await e.stop();
-  e.handlers.final = e.handlers.final.filter((f) => f !== onFinal);
+  e.handlers.final = (e.handlers.final || []).filter((f) => f !== onFinal);
   setState("stopped");
   const dec = finals.reduce((a, m) => a + m.decode_ms, 0) / 1000, aud = finals.reduce((a, m) => a + m.seg_sec, 0);
   return { finals: finals.map((m) => ({ start: m.audio_start, end: m.audio_end, reason: m.reason, text: m.text })),
@@ -614,8 +669,8 @@ st.liveSamples = async (samples, { chunk = 800, config } = {}) => {
   }
   const tStop = performance.now();
   const stopped = await e.stop();
-  e.handlers.partial = e.handlers.partial.filter((f) => f !== onP);
-  e.handlers.final = e.handlers.final.filter((f) => f !== onF);
+  e.handlers.partial = (e.handlers.partial || []).filter((f) => f !== onP);
+  e.handlers.final = (e.handlers.final || []).filter((f) => f !== onF);
   setState("stopped");
   return { pushes, events: evs, chunk, t_stop: tStop, stopped, memory: e.memory ? await e.memory() : {} };
 };

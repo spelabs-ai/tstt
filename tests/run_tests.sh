@@ -120,5 +120,10 @@ else
 fi
 if $PY tests/test_segmenter_parity.py build/asan/test_serve > "$T/segparity.txt" 2>&1; then tail -1 "$T/segparity.txt"
 else grep -E "FAIL|Error" "$T/segparity.txt"; echo "FAIL: segmenter parity"; fail=1; fi
+# 7. word timestamps (needs a real TDT/CTC model and speech; the ASan build)
+WM=models/accurate.q8.tstt
+if [ -f "$WM" ] && [ -f "$LS" ]; then
+    if run build/asan/test_words "$WM" "$LS"; then tail -1 "$T/out.txt"; else echo "FAIL: test_words"; cat "$T/out.txt"; fail=1; fi
+else echo "skip test_words (models/accurate.q8.tstt or $LS not present)"; fi
 [ $fail -eq 0 ] && echo "ALL ROBUSTNESS TESTS PASSED" || echo "ROBUSTNESS TESTS FAILED"
 exit $fail

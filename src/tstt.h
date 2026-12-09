@@ -60,6 +60,29 @@ int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out,
  * model, and joins transcripts in exact chronological order (deterministic across any thread count). */
 int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap);
 
+/* Word timestamps. One word of the transcript with its position in the audio, from the model's own alignment:
+ * the encoder frame at which the decoder emitted the word's first piece, and the frame at which its last piece's
+ * span ends (TDT: the emission frame plus the predicted duration, NeMo's word offsets; CTC: the last frame of the
+ * last piece's run). A frame is tstt_frame_seconds() long (80 ms for FastConformer, 40 ms for Conformer), so times
+ * are good to about one frame. `off` and `len` are the byte range of the word in the transcript. */
+typedef struct {
+    int off, len;
+    float start, end; /* seconds from the start of the audio */
+} tstt_word;
+
+/* Seconds per encoder frame: hop (10 ms) times the subsampling factor of the model. */
+float tstt_frame_seconds(const tstt_model *m);
+
+/* tstt_transcribe / tstt_transcribe_chunked that also fill `words` (at most max_words entries; may be NULL when
+ * max_words is 0). *n_words (may be NULL) receives the number of words in the transcript, which can exceed max_words,
+ * as snprintf's return value can exceed its buffer. The transcript is the same bytes as without words. In the
+ * chunked call times are from the start of the whole audio and offsets index the joined transcript.
+ * Returns -1 for Cohere models, which have no per-token frame times. */
+int tstt_transcribe_words(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap,
+                          tstt_word *words, int max_words, int *n_words);
+int tstt_transcribe_chunked_words(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out,
+                                  size_t out_cap, tstt_word *words, int max_words, int *n_words);
+
 /* Per-session mutable state (work arena, quantization scratch, optional position cache, thread pool).
  * An immutable tstt_model loaded once (e.g. from XIP flash or mmap) can be shared concurrently by multiple states. */
 tstt_state *tstt_state_new(const tstt_model *m);

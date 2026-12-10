@@ -141,6 +141,8 @@ build/test_loader: tests/test_loader.c build/libtstt.a | build
 	$(CC) $(CFLAGS) $(BASEFLAGS) $^ $(LIBS) -o $@
 build/test_serve: tests/test_serve.c cli/ws.c cli/segmenter.c $(SERVE_HDRS) | build
 	$(CC) $(CFLAGS) tests/test_serve.c cli/ws.c cli/segmenter.c -lm -o $@
+build/test_words: tests/test_words.c build/libtstt.a | build
+	$(CC) $(CFLAGS) $(BASEFLAGS) $^ $(LIBS) -o $@
 build/bench_gemm: tests/bench_gemm.c build/libtstt.a | build
 	$(CC) $(CFLAGS) $(BASEFLAGS) -DTSTT_BENCH_THREADS $^ $(LIBS) -o $@
 
@@ -156,13 +158,15 @@ build/asan/tstt: cli/main.c $(SERVE_SRC) $(SERVE_HDRS) $(ASAN_LIB)
 build/asan/test_serve: tests/test_serve.c cli/ws.c cli/segmenter.c $(SERVE_HDRS)
 	@mkdir -p build/asan
 	$(CC) $(CFLAGS) $(SAN) tests/test_serve.c cli/ws.c cli/segmenter.c -lm -o $@
+build/asan/test_words: tests/test_words.c $(ASAN_LIB)
+	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $^ $(LIBS) -o $@
 build/asan/test_loader: tests/test_loader.c $(ASAN_LIB)
 	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $^ $(LIBS) -o $@
 build/asan/test_kernels: tests/test_kernels.c $(ASAN_KOBJ) build/asan/dispatch.o build/asan/threads.o
 	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $^ $(LIBS) -o $@
 
 test: build/tstt build/test_kernels build/test_loader build/asan/tstt build/asan/test_loader build/asan/test_kernels \
-      build/test_serve build/asan/test_serve
+      build/test_serve build/asan/test_serve build/asan/test_words
 	./build/test_kernels
 	./build/asan/test_kernels
 	./build/test_serve

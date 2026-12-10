@@ -154,6 +154,7 @@ The transcript goes to stdout; the engine's info lines (model, kernel table, tim
 build/tstt -m models/accurate.q8.tstt -t 4 hello.wav              # 4 threads (same output for any thread count)
 build/tstt -m models/cohere_nano.q8.tstt -t 4 --lang en hello.wav # Cohere: omit --lang for auto language detection
 build/tstt -m models/cohere_nano.q8.tstt -t 4 --chunk long.wav    # split long audio at pauses (30 s chunks)
+build/tstt -m models/accurate.q8.tstt --chunk --json a.wav  # {"file", "text", "words": [{"w", "start", "end"}, ...]}: word times in seconds
 build/tstt -m models/tiny.q8.tstt a.wav b.wav c.wav               # several files, model loaded once
 build/tstt -m models/tiny.q8.tstt -l list.tsv                     # rows: id<TAB>wav_path  ->  id<TAB>transcript
 tools/transcribe.sh -m models/tiny.q8.tstt memo.m4a               # macOS: any format afconvert reads
@@ -167,6 +168,12 @@ demo/run.sh      # builds the shared library, starts a server on 127.0.0.1:8765 
 
 The page sends microphone audio to the local server, which re-decodes the current utterance every 250 ms and
 finalizes it after 700 ms of silence. Nothing leaves `127.0.0.1`. See [demo/README.md](demo/README.md).
+
+With `--json` the output is one JSON object per file with the file's name (and its id with `-l`), the transcript and
+one entry per word, with start and end times in seconds. The words are the transcript split on spaces. They come from the model's own alignment (the encoder frame at which the decoder emitted the word's
+first piece, and where its last piece ends), so they are good to one encoder frame: 80 ms for the Accurate model, 40 ms
+for the Tiny one. No second model or pass is used. `tstt_transcribe_words` and `tstt_transcribe_chunked_words` in
+`src/tstt.h` return the same to a program.
 
 **Use it as a library.** Link `build/libtstt.a` (or `make shared`) and include `src/tstt.h`:
 
@@ -322,7 +329,8 @@ The details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **16 kHz WAV input only;** there is no resampler in the engine (use `ffmpeg` or `afconvert`).
 - **Languages and audio quality:** Tiny and Accurate are English only; Cohere Transcribe 2 Nano supports 14 languages.
   Accuracy is lower on noisy, accented or telephone audio than on clean read speech.
-- **Greedy decoding** only: no beam search, no language model, no timestamps yet.
+- **Greedy decoding** only: no beam search, no language model. Word timestamps (`--json`) are available for Tiny and Accurate (good to one
+  encoder frame: 80 ms Accurate, 40 ms Tiny), not yet for Cohere models.
 
 ## Roadmap
 
@@ -333,7 +341,7 @@ The details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Raspberry Pi (tested on real hardware) | 🔭 planned |
 | Microcontrollers (ESP32-S3 class: int4 kernels, static memory) | 🔭 planned |
 | Native Windows build | 🔭 planned |
-| Chunking for long audio, timestamps | 🔭 planned |
+| Chunking for long audio | 🔭 planned |
 
 Nothing in this table works today. If one of these matters to you, open an issue.
 

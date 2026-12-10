@@ -112,6 +112,16 @@ struct tstt_model {
 #endif
 };
 
+/* Collects the words of one utterance for tstt_transcribe_words: `w` has room for `cap` words, `n` counts every word
+ * found. off0 and t0 place the utterance in a larger transcript and audio (chunked transcription). */
+typedef struct {
+    tstt_word *w;
+    int cap, n;
+    size_t off0;
+    float t0, fs;
+    int ext; /* the last piece put text into the last word, so what follows without text still moves its end */
+} wsink_t;
+
 struct tstt_state {
     const tstt_model *m;
     /* execution: main context (pool when threads > 1) and one pool-less context per thread for attention tasks */
@@ -125,6 +135,7 @@ struct tstt_state {
     int8_t *pc_q;
     float *pc_s;
     int32_t *pc_sum;
+    wsink_t *ws; /* set for the duration of a tstt_transcribe_words call, else NULL */
     uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
     size_t arena_cap;
     int arena_ext;
@@ -1195,15 +1206,53 @@ static void put_piece(const char *pc, char *out, size_t out_cap, size_t *n) {
     }
 }
 
+/* The last word ends no earlier than frame_end, while the decoder is still inside it. */
+static void ws_end(wsink_t *s, int frame_end) {
+    if (!s->ext || s->n < 1 || s->n > s->cap) return;
+    const float end = s->t0 + (float)frame_end * s->fs;
+    if (end > s->w[s->n - 1].end) s->w[s->n - 1].end = end;
+}
+
+/* Word timing: called after a piece was appended at out[n0..n). The words are read off the text itself: a byte
+ * that begins the transcript or follows a space starts a word, any other byte extends the last one, so the words are
+ * the transcript split on spaces. A word starts at the frame of its first piece and ends at frame_end of its last.
+ * A piece that leaves no text is a bare boundary, which closes the word, unless out_cap cut it off: then only a piece
+ * that would have begun a new word (U+2581 first) closes it, so a word cut short keeps the end of the whole word, as
+ * it does when chunks are transcribed into their own buffers and joined. */
+static void ws_piece(wsink_t *s, const char *pc, const char *out, size_t out_cap, size_t n0, size_t n, int frame,
+                     int frame_end) {
+    int text = 0;
+    for (size_t i = n0; i < n; i++) {
+        if (out[i] == ' ') continue;
+        text = 1;
+        if (i == 0 || out[i - 1] == ' ') {
+            const float start = s->t0 + (float)frame * s->fs;
+            if (s->n < s->cap) s->w[s->n] = (tstt_word){(int)(s->off0 + i), 0, start, start};
+            s->n++;
+        }
+        if (s->n >= 1 && s->n <= s->cap) s->w[s->n - 1].len = (int)(s->off0 + i + 1) - s->w[s->n - 1].off;
+    }
+    if (text) s->ext = 1;
+    else if (n + 1 < out_cap ||
+             ((unsigned char)pc[0] == 0xE2 && (unsigned char)pc[1] == 0x96 && (unsigned char)pc[2] == 0x81))
+        s->ext = 0;
+    ws_end(s, frame_end);
+}
+
 /* CTC greedy step: argmax per frame, collapse repeats, drop blanks (index V - 1). */
-static void ctc_greedy_step(const tstt_model *m, const float *logits, int T, int *prev, char *out, size_t out_cap, size_t *n) {
+static void ctc_greedy_step(const tstt_model *m, const float *logits, int T, int *prev, char *out, size_t out_cap, size_t *n,
+                            wsink_t *ws, int tbase) {
     const int V = m->n_vocab + 1;
     int p = *prev;
     for (int t = 0; t < T; t++) {
         const float *r = logits + (size_t)t * V;
         int best = 0;
         for (int c = 1; c < V; c++) if (r[c] > r[best]) best = c;
-        if (best != p && best != V - 1) put_piece(m->vocab[best], out, out_cap, n);
+        if (best != p && best != V - 1) {
+            const size_t n0 = *n;
+            put_piece(m->vocab[best], out, out_cap, n);
+            if (ws) ws_piece(ws, m->vocab[best], out, out_cap, n0, *n, tbase + t, tbase + t + 1);
+        } else if (ws && best == p && best != V - 1) ws_end(ws, tbase + t + 1); /* a repeat lengthens the run */
         p = best;
     }
     *prev = p;
@@ -1284,7 +1333,12 @@ static size_t tdt_greedy(const tstt_model *m, tstt_state *st, const float *x, in
             for (int i = 1; i < nd; i++) if (l[V + 1 + i] > l[V + 1 + di]) di = i;
             const int dur = m->dur[di];
             if (k == V) { t += dur > 0 ? dur : 1; nsym = 0; continue; }
+            const size_t n0 = n;
             put_piece(m->vocab[k], out, out_cap, &n);
+            if (st->ws) { /* a piece of duration 0 still takes a frame; no word ends past the utterance */
+                const int te = t + (dur > 0 ? dur : 1);
+                ws_piece(st->ws, m->vocab[k], out, out_cap, n0, n, t, te < T ? te : T);
+            }
             tdt_predict(m, st, k, h, c, gates, P);
             if (dur > 0) { t += dur; nsym = 0; }
             else if (++nsym >= m->max_sym) { t += 1; nsym = 0; }
@@ -1528,12 +1582,12 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         if (want_dump) {
             linear(st, &m->dec, x, T, logits);
             dump(m, "logits", logits, (size_t)T * V);
-            if (!st->err) ctc_greedy_step(m, logits, T, &prev, out, out_cap, &n);
+            if (!st->err) ctc_greedy_step(m, logits, T, &prev, out, out_cap, &n, st->ws, 0);
         } else {
             for (int t0 = 0; t0 < T && !st->err; t0 += CTC_STRIP) {
                 const int nt = T - t0 < CTC_STRIP ? T - t0 : CTC_STRIP;
                 linear(st, &m->dec, x + (size_t)t0 * d, nt, logits);
-                if (!st->err) ctc_greedy_step(m, logits, nt, &prev, out, out_cap, &n);
+                if (!st->err) ctc_greedy_step(m, logits, nt, &prev, out, out_cap, &n, st->ws, t0);
             }
         }
         PE(8);
@@ -1555,6 +1609,44 @@ int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out,
     return tstt_transcribe_state(m, m ? m->def : NULL, audio, n_samples, out, out_cap);
 }
 
+/* Seconds per encoder frame: the 10 ms mel hop (HOP in frontend.c) times the subsampling factor. */
+static float frame_seconds(const tstt_model *m) {
+    return m ? (float)(160 * (m->sub_type == SUB_STRIDING ? 4 : 8)) / 16000.f : 0.f;
+}
+
+/* One utterance with its words collected into `s` (which the caller has placed with off0, t0 and ext = 0). */
+static int transcribe_words_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples, char *out,
+                                  size_t out_cap, wsink_t *s) {
+#ifdef TSTT_COHERE
+    if (s && m && m->cohere) { /* the Cohere decoder keeps no per-token frame times: no word timestamps */
+        if (out && out_cap) out[0] = 0;
+        return -1;
+    }
+#endif
+    st->ws = s;
+    const int r = tstt_transcribe_state(m, st, audio, n_samples, out, out_cap);
+    st->ws = NULL;
+    return r;
+}
+
+static void ws_init(wsink_t *s, const tstt_model *m, tstt_word *words, int max_words) {
+    memset(s, 0, sizeof *s);
+    s->w = words;
+    s->cap = words ? (max_words > 0 ? max_words : 0) : 0;
+    s->fs = frame_seconds(m);
+}
+
+int tstt_transcribe_words(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap, tstt_word *words,
+                          int max_words, int *n_words) {
+    if (n_words) *n_words = 0;
+    if (!m) return -1;
+    wsink_t s;
+    ws_init(&s, m, words, max_words);
+    const int r = transcribe_words_state(m, m->def, audio, n_samples, out, out_cap, &s);
+    if (r >= 0 && n_words) *n_words = s.n;
+    return r;
+}
+
 /* ------------------------------------------------------------------ core chunked transcription */
 /* Splits long audio at quietest 300 ms energy dips (O(1) scratch, zero audio copy, float32 only) and runs chunks
  * concurrently over the model's thread pool using one shared immutable model and per-worker tstt_state. */
@@ -1565,6 +1657,7 @@ typedef struct {
     const chunk_span_t *spans;
     tstt_state **states;
     char **texts;
+    wsink_t *sinks; /* one per chunk, or NULL when the words are not wanted */
 } chunk_job_t;
 
 static void chunk_worker(void *a, int task, int th) {
@@ -1573,7 +1666,14 @@ static void chunk_worker(void *a, int task, int th) {
     const size_t cap = (size_t)sp.len / 100 + 1024; /* >= 160 bytes/sec + headroom (multi-byte UTF-8 safe) */
     char *buf = (char *)malloc(cap);
     if (!buf) return;
-    if (tstt_transcribe_state(j->m, j->states[th], j->audio + sp.start, sp.len, buf, cap) < 0) {
+    wsink_t *ws = j->sinks ? &j->sinks[task] : NULL;
+    if (ws) { /* a word needs a character and a space, so at most cap / 2 + 1 of them */
+        ws->w = (tstt_word *)malloc(sizeof(tstt_word) * (cap / 2 + 1));
+        if (!ws->w) { free(buf); return; }
+        ws->cap = (int)(cap / 2 + 1);
+        ws->t0 = (float)((double)sp.start / 16000.0);
+    }
+    if (transcribe_words_state(j->m, j->states[th], j->audio + sp.start, sp.len, buf, cap, ws) < 0) {
         free(buf);
         return;
     }
@@ -1586,8 +1686,13 @@ static float frame_energy(const float *x, int n) {
     return s / (float)n;
 }
 
-int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap) {
+static int chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap,
+                   tstt_word *words, int max_words, int *n_words) {
     if (out && out_cap) out[0] = 0;
+    if (n_words) *n_words = 0;
+    const int want_words = n_words != NULL;
+    wsink_t gs; /* the words of the whole transcript */
+    ws_init(&gs, m, words, max_words);
     if (!m || !m->def || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) || (!out && out_cap))
         return -1;
     if (max_chunk_s <= 0.f) {
@@ -1604,7 +1709,11 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
     const int CF = 320; /* 20 ms at 16 kHz */
     const int max_f = (int)(max_chunk_s * (16000.f / CF));
     const int max_s = max_f * CF;
-    if (n_samples <= max_s) return tstt_transcribe_state(m, m->def, audio, n_samples, out, out_cap);
+    if (n_samples <= max_s) {
+        const int r = transcribe_words_state(m, m->def, audio, n_samples, out, out_cap, want_words ? &gs : NULL);
+        if (r >= 0 && want_words) *n_words = gs.n;
+        return r;
+    }
     for (int i = 0; i < n_samples; i++)
         if (!isfinite(audio[i])) return -1;
 
@@ -1653,8 +1762,11 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
             const size_t prev_pos = pos;
             const int need_sp = pos > 0 && sep_space != 0;
             if (need_sp && pos + 1 < out_cap) out[pos++] = ' ';
-            const int r = tstt_transcribe_state(m, def, audio + spans[i].start, spans[i].len,
-                                                out + pos, out_cap > pos ? out_cap - pos : 0);
+            gs.off0 = pos;
+            gs.t0 = (float)((double)spans[i].start / 16000.0);
+            gs.ext = 0;
+            const int r = transcribe_words_state(m, def, audio + spans[i].start, spans[i].len, out + pos,
+                                                 out_cap > pos ? out_cap - pos : 0, want_words ? &gs : NULL);
             if (r < 0) err = 1;
             else if (r == 0) pos = prev_pos;
             else {
@@ -1672,7 +1784,9 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
         const int saved_nt = def->nthreads;
         tstt_state *states[64] = {0};
         char **texts = (char **)calloc((size_t)n_sp, sizeof(char *));
-        if (!texts) { free(spans); return -1; }
+        wsink_t *sinks = want_words ? (wsink_t *)calloc((size_t)n_sp, sizeof *sinks) : NULL;
+        if (!texts || (want_words && !sinks)) { free(texts); free(sinks); free(spans); return -1; }
+        for (int i = 0; i < n_sp && sinks; i++) sinks[i].fs = gs.fs;
         def->ctx.pool = NULL;
         def->nthreads = 1;
         states[0] = def;
@@ -1685,7 +1799,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
 #endif
         }
         if (!err) {
-            chunk_job_t job = {m, audio, spans, states, texts};
+            chunk_job_t job = {m, audio, spans, states, texts, sinks};
             tstt_pool_run(pool, n_sp, chunk_worker, &job);
             for (int i = 0; i < n_sp; i++)
                 if (!texts[i]) err = 1;
@@ -1707,16 +1821,39 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
                 const size_t len = strlen(texts[i]);
                 const size_t take = out_cap > pos + 1 ? (len < out_cap - pos - 1 ? len : out_cap - pos - 1) : 0;
                 if (take) memcpy(out + pos, texts[i], take);
+                for (int k = 0; sinks && k < sinks[i].n && k < sinks[i].cap; k++) {
+                    tstt_word w = sinks[i].w[k];
+                    if ((size_t)w.off >= take) break; /* past out_cap */
+                    if ((size_t)(w.off + w.len) > take) w.len = (int)take - w.off; /* cut, as in the serial path */
+                    w.off += (int)pos;
+                    if (gs.n < gs.cap) gs.w[gs.n] = w;
+                    gs.n++;
+                }
                 pos += take;
             }
         }
-        for (int i = 0; i < n_sp; i++) free(texts[i]);
+        for (int i = 0; i < n_sp; i++) {
+            free(texts[i]);
+            if (sinks) free(sinks[i].w);
+        }
         free(texts);
+        free(sinks);
     }
     free(spans);
 #ifdef TSTT_COHERE
     if (m->cohere && pos > 0) pos = utf8_safe_trim_end(out, pos);
 #endif
     if (out_cap) out[pos < out_cap ? pos : out_cap - 1] = 0;
+    if (!err && want_words) *n_words = gs.n;
     return err ? -1 : (int)pos;
+}
+
+int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap) {
+    return chunked(m, audio, n_samples, max_chunk_s, out, out_cap, NULL, 0, NULL);
+}
+
+int tstt_transcribe_chunked_words(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out,
+                                  size_t out_cap, tstt_word *words, int max_words, int *n_words) {
+    int dummy;
+    return chunked(m, audio, n_samples, max_chunk_s, out, out_cap, words, max_words, n_words ? n_words : &dummy);
 }

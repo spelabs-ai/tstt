@@ -11,6 +11,10 @@
  *   --no-fp16      arm64: no f16 GEMM (f16 weights -> f32 at load)
  *   --no-pos-cache recompute the attention position rows per utterance (A/B; same results)
  *   --fast-lstm    TDT: vectorized LSTM sigmoid / tanh (not libm; LSTM state differs in the last bits)
+ *   --json         print one JSON object per file: {"file": ..., "text": ..., "words": [{"w": ..., "start": s,
+ *                  "end": s}, ...]} with word timestamps in seconds from the model's own alignment (see tstt_word
+ *                  in src/tstt.h); with -l each line also has "id", the list's id. Not for Cohere models (they
+ *                  have no per-token frame times)
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)
  *   -t N           N threads (default 1; results are identical for any N)
  * Timing (model load, total audio, total compute, RTF) goes to stderr. Compute time excludes WAV file I/O. */
@@ -42,13 +46,68 @@ static double now(void) {
 
 static double total_audio = 0, total_compute = 0;
 static char text[1 << 16];
-static int use_chunk = 0;
+static int use_chunk = 0, use_json = 0;
 static float chunk_s = 0.0f; /* 0 = model default (20 s Conformer, 30 s Cohere) */
+
+static void json_str(const char *s, size_t n) {
+    putchar('"');
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') printf("\\%c", c);
+        else if (c < 0x20) printf("\\u%04x", c);
+        else putchar(c);
+    }
+    putchar('"');
+}
+
+/* --json: the transcript and its words. The buffers are sized from the audio (at most 160 bytes
+ * per second, and a word needs a character and a space), so a long file is not cut off at sizeof text. */
+static int run_json(tstt_model *m, const char *id, const char *path, const float *a, int n, double *compute) {
+    const size_t cap = (size_t)n / 100 + 1024; /* as in the chunk workers: multi-byte UTF-8 safe */
+    char *buf = (char *)malloc(cap);
+    tstt_word *w = (tstt_word *)malloc(sizeof *w * (cap / 2 + 1));
+    int nw = 0, r = -1;
+    if (buf && w) {
+        double t0 = now();
+        r = use_chunk ? tstt_transcribe_chunked_words(m, a, n, chunk_s, buf, cap, w, (int)(cap / 2 + 1), &nw)
+                      : tstt_transcribe_words(m, a, n, buf, cap, w, (int)(cap / 2 + 1), &nw);
+        *compute = now() - t0;
+    }
+    if (r < 0) fprintf(stderr, "%s: transcription failed (invalid samples or out of memory)\n", path);
+    else {
+        if (nw > (int)(cap / 2 + 1)) nw = (int)(cap / 2 + 1);
+        putchar('{'); /* the id and the file first, so a line can be matched to its input without parsing the words */
+        if (id) { printf("\"id\":"); json_str(id, strlen(id)); putchar(','); }
+        printf("\"file\":");
+        json_str(path, strlen(path));
+        printf(",\"text\":");
+        json_str(buf, (size_t)r);
+        printf(",\"words\":[");
+        for (int i = 0; i < nw; i++) {
+            printf("%s{\"w\":", i ? "," : "");
+            json_str(buf + w[i].off, (size_t)w[i].len);
+            printf(",\"start\":%.3f,\"end\":%.3f}", w[i].start, w[i].end);
+        }
+        printf("]}\n");
+        fflush(stdout);
+    }
+    free(buf);
+    free(w);
+    return r < 0;
+}
 
 static int run(tstt_model *m, const char *id, const char *path) {
     float *a = NULL;
     int n = 0;
     if (tstt_read_wav(path, &a, &n) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
+    if (use_json) {
+        double compute = 0;
+        const int e = run_json(m, id, path, a, n, &compute);
+        total_compute += compute;
+        total_audio += n / 16000.0;
+        free(a);
+        return e;
+    }
     double t0 = now();
     int r = use_chunk ? tstt_transcribe_chunked(m, a, n, chunk_s, text, sizeof text)
                       : tstt_transcribe(m, a, n, text, sizeof text);
@@ -82,6 +141,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-pos-cache")) flags |= TSTT_FLAG_NO_POS_CACHE;
         else if (!strcmp(argv[i], "--fast-lstm")) flags |= TSTT_FLAG_FAST_LSTM;
         else if (!strcmp(argv[i], "--no-file-rowsums")) flags |= TSTT_FLAG_NO_FILE_ROWSUMS;
+        else if (!strcmp(argv[i], "--json")) use_json = 1;
         else if (!strcmp(argv[i], "--chunk")) use_chunk = 1;
         else if (!strcmp(argv[i], "--chunk-s") && i + 1 < argc) { use_chunk = 1; chunk_s = (float)atof(argv[++i]); }
         else if (!strcmp(argv[i], "--lang") && i + 1 < argc) lang = argv[++i];
@@ -93,7 +153,7 @@ int main(int argc, char **argv) {
     if (!model || (!list && first >= argc)) {
         fprintf(stderr, "usage: %s -m model.tstt [--dump DIR] [--chunk] [--chunk-s SEC] [--lang CODE] [--verbatim|--clean]\n"
                         "       [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16]\n"
-                        "       [--no-pos-cache] [--fast-lstm] [--no-file-rowsums] [-t threads] (-l list.tsv | file.wav ...)\n"
+                        "       [--no-pos-cache] [--fast-lstm] [--no-file-rowsums] [--json] [-t threads] (-l list.tsv | file.wav ...)\n"
                         "       %s serve [--port N] [--model FILE] ...   local app for the web app (--help for options)\n",
                 argv[0], argv[0]);
         return 2;
@@ -106,6 +166,14 @@ int main(int argc, char **argv) {
     if (lang && tstt_set_language(m, lang) != 0) { fprintf(stderr, "tstt: unsupported language '%s'\n", lang); tstt_free(m); return 1; }
     if (mode && tstt_set_mode(m, mode) != 0) { fprintf(stderr, "tstt: unsupported mode '%s'\n", mode); tstt_free(m); return 1; }
     if (threads > 1) threads = tstt_set_threads(m, threads);
+    if (use_json) { /* the words call refuses a Cohere model whatever the audio: say why once, not per file */
+        char none[1];
+        if (tstt_transcribe_words(m, NULL, 0, none, sizeof none, NULL, 0, NULL) < 0) {
+            fprintf(stderr, "tstt: --json: word timestamps are not supported for Cohere models\n");
+            tstt_free(m);
+            return 1;
+        }
+    }
     int err = 0;
     if (list) {
         FILE *f = fopen(list, "r");

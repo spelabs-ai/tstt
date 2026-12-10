@@ -119,7 +119,7 @@ typedef struct {
     int cap, n;
     size_t off0;
     float t0, fs;
-    int open, pend; /* a word is open (later pieces extend it); a bare word boundary is waiting for its piece */
+    int ext; /* the last piece put text into the last word, so what follows without text still moves its end */
 } wsink_t;
 
 struct tstt_state {
@@ -1206,38 +1206,37 @@ static void put_piece(const char *pc, char *out, size_t out_cap, size_t *n) {
     }
 }
 
-/* Word timing: called after a piece was appended at out[n0..n). A piece that starts with U+2581 (or follows a bare
- * one) opens a word; any other piece extends the open word. The word starts at its first piece's emission frame and
- * ends where its last piece's span ends. */
-static void ws_piece(wsink_t *s, const char *pc, const char *out, size_t n0, size_t n, int frame, int span) {
-    const int bnd = (unsigned char)pc[0] == 0xE2 && (unsigned char)pc[1] == 0x96 && (unsigned char)pc[2] == 0x81;
-    size_t b = n0;
-    while (b < n && out[b] == ' ') b++;
-    if (b == n) { /* nothing visible: a bare boundary piece (or one cut off by out_cap) */
-        if (bnd) s->pend = 1;
-        return;
-    }
-    const float end = s->t0 + (float)(frame + span) * s->fs;
-    /* Sentence punctuation joins the word before it and leaves its end alone: the model spreads a pause over the mark
-     * (NeMo's _refine_timestamps pins such a token to the previous token's end for the same reason). */
-    int punct = s->open;
-    for (size_t i = b; i < n && punct; i++) punct = strchr(".,?!;:\"", out[i]) != NULL;
-    if (!punct && (bnd || s->pend || !s->open)) {
-        if (s->n < s->cap) s->w[s->n] = (tstt_word){(int)(s->off0 + b), (int)(n - b), s->t0 + (float)frame * s->fs, end};
-        s->n++;
-        s->open = 1;
-        s->pend = 0;
-    } else if (s->n <= s->cap) {
-        tstt_word *w = &s->w[s->n - 1];
-        w->len = (int)(s->off0 + n) - w->off;
-        if (!punct && end > w->end) w->end = end;
-    }
-}
-/* CTC: a repeated label lengthens the last piece's run, so the word ends where the run ends. */
-static void ws_run(wsink_t *s, int frame_end) {
-    if (!s->open || s->pend || s->n < 1 || s->n > s->cap) return;
+/* The last word ends no earlier than frame_end, while the decoder is still inside it. */
+static void ws_end(wsink_t *s, int frame_end) {
+    if (!s->ext || s->n < 1 || s->n > s->cap) return;
     const float end = s->t0 + (float)frame_end * s->fs;
     if (end > s->w[s->n - 1].end) s->w[s->n - 1].end = end;
+}
+
+/* Word timing: called after a piece was appended at out[n0..n). The words are read off the text itself: a byte
+ * that begins the transcript or follows a space starts a word, any other byte extends the last one, so the words are
+ * the transcript split on spaces. A word starts at the frame of its first piece and ends at frame_end of its last.
+ * A piece that leaves no text is a bare boundary, which closes the word, unless out_cap cut it off: then only a piece
+ * that would have begun a new word (U+2581 first) closes it, so a word cut short keeps the end of the whole word, as
+ * it does when chunks are transcribed into their own buffers and joined. */
+static void ws_piece(wsink_t *s, const char *pc, const char *out, size_t out_cap, size_t n0, size_t n, int frame,
+                     int frame_end) {
+    int text = 0;
+    for (size_t i = n0; i < n; i++) {
+        if (out[i] == ' ') continue;
+        text = 1;
+        if (i == 0 || out[i - 1] == ' ') {
+            const float start = s->t0 + (float)frame * s->fs;
+            if (s->n < s->cap) s->w[s->n] = (tstt_word){(int)(s->off0 + i), 0, start, start};
+            s->n++;
+        }
+        if (s->n >= 1 && s->n <= s->cap) s->w[s->n - 1].len = (int)(s->off0 + i + 1) - s->w[s->n - 1].off;
+    }
+    if (text) s->ext = 1;
+    else if (n + 1 < out_cap ||
+             ((unsigned char)pc[0] == 0xE2 && (unsigned char)pc[1] == 0x96 && (unsigned char)pc[2] == 0x81))
+        s->ext = 0;
+    ws_end(s, frame_end);
 }
 
 /* CTC greedy step: argmax per frame, collapse repeats, drop blanks (index V - 1). */
@@ -1252,8 +1251,8 @@ static void ctc_greedy_step(const tstt_model *m, const float *logits, int T, int
         if (best != p && best != V - 1) {
             const size_t n0 = *n;
             put_piece(m->vocab[best], out, out_cap, n);
-            if (ws) ws_piece(ws, m->vocab[best], out, n0, *n, tbase + t, 1);
-        } else if (ws && best == p && best != V - 1) ws_run(ws, tbase + t + 1);
+            if (ws) ws_piece(ws, m->vocab[best], out, out_cap, n0, *n, tbase + t, tbase + t + 1);
+        } else if (ws && best == p && best != V - 1) ws_end(ws, tbase + t + 1); /* a repeat lengthens the run */
         p = best;
     }
     *prev = p;
@@ -1336,7 +1335,10 @@ static size_t tdt_greedy(const tstt_model *m, tstt_state *st, const float *x, in
             if (k == V) { t += dur > 0 ? dur : 1; nsym = 0; continue; }
             const size_t n0 = n;
             put_piece(m->vocab[k], out, out_cap, &n);
-            if (st->ws) ws_piece(st->ws, m->vocab[k], out, n0, n, t, dur);
+            if (st->ws) { /* a piece of duration 0 still takes a frame; no word ends past the utterance */
+                const int te = t + (dur > 0 ? dur : 1);
+                ws_piece(st->ws, m->vocab[k], out, out_cap, n0, n, t, te < T ? te : T);
+            }
             tdt_predict(m, st, k, h, c, gates, P);
             if (dur > 0) { t += dur; nsym = 0; }
             else if (++nsym >= m->max_sym) { t += 1; nsym = 0; }
@@ -1607,16 +1609,19 @@ int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out,
     return tstt_transcribe_state(m, m ? m->def : NULL, audio, n_samples, out, out_cap);
 }
 
-float tstt_frame_seconds(const tstt_model *m) {
-    /* 10 ms mel hop (HOP in frontend.c) times the subsampling factor */
+/* Seconds per encoder frame: the 10 ms mel hop (HOP in frontend.c) times the subsampling factor. */
+static float frame_seconds(const tstt_model *m) {
     return m ? (float)(160 * (m->sub_type == SUB_STRIDING ? 4 : 8)) / 16000.f : 0.f;
 }
 
-/* One utterance with its words collected into `s` (which the caller has placed with off0, t0 and open = 0). */
+/* One utterance with its words collected into `s` (which the caller has placed with off0, t0 and ext = 0). */
 static int transcribe_words_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples, char *out,
                                   size_t out_cap, wsink_t *s) {
 #ifdef TSTT_COHERE
-    if (s && m && m->cohere) return -1; /* the Cohere decoder keeps no per-token frame times: no word timestamps */
+    if (s && m && m->cohere) { /* the Cohere decoder keeps no per-token frame times: no word timestamps */
+        if (out && out_cap) out[0] = 0;
+        return -1;
+    }
 #endif
     st->ws = s;
     const int r = tstt_transcribe_state(m, st, audio, n_samples, out, out_cap);
@@ -1628,7 +1633,7 @@ static void ws_init(wsink_t *s, const tstt_model *m, tstt_word *words, int max_w
     memset(s, 0, sizeof *s);
     s->w = words;
     s->cap = words ? (max_words > 0 ? max_words : 0) : 0;
-    s->fs = tstt_frame_seconds(m);
+    s->fs = frame_seconds(m);
 }
 
 int tstt_transcribe_words(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap, tstt_word *words,
@@ -1759,7 +1764,7 @@ static int chunked(tstt_model *m, const float *audio, int n_samples, float max_c
             if (need_sp && pos + 1 < out_cap) out[pos++] = ' ';
             gs.off0 = pos;
             gs.t0 = (float)((double)spans[i].start / 16000.0);
-            gs.open = gs.pend = 0;
+            gs.ext = 0;
             const int r = transcribe_words_state(m, def, audio + spans[i].start, spans[i].len, out + pos,
                                                  out_cap > pos ? out_cap - pos : 0, want_words ? &gs : NULL);
             if (r < 0) err = 1;
@@ -1818,7 +1823,8 @@ static int chunked(tstt_model *m, const float *audio, int n_samples, float max_c
                 if (take) memcpy(out + pos, texts[i], take);
                 for (int k = 0; sinks && k < sinks[i].n && k < sinks[i].cap; k++) {
                     tstt_word w = sinks[i].w[k];
-                    if ((size_t)(w.off + w.len) > take) break; /* cut off by out_cap */
+                    if ((size_t)w.off >= take) break; /* past out_cap */
+                    if ((size_t)(w.off + w.len) > take) w.len = (int)take - w.off; /* cut, as in the serial path */
                     w.off += (int)pos;
                     if (gs.n < gs.cap) gs.w[gs.n] = w;
                     gs.n++;

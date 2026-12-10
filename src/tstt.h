@@ -62,22 +62,21 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
 
 /* Word timestamps. One word of the transcript with its position in the audio, from the model's own alignment:
  * the encoder frame at which the decoder emitted the word's first piece, and the frame at which its last piece's
- * span ends (TDT: the emission frame plus the predicted duration, NeMo's word offsets; CTC: the last frame of the
- * last piece's run). A frame is tstt_frame_seconds() long (80 ms for FastConformer, 40 ms for Conformer), so times
- * are good to about one frame. `off` and `len` are the byte range of the word in the transcript. */
+ * span ends (TDT: the emission frame plus the predicted duration, NeMo's word offsets, at least one frame; CTC: the
+ * last frame of the last piece's run). A frame is 80 ms for FastConformer and 40 ms for Conformer, so times are good
+ * to about one frame, start < end, and no word ends after the last frame of its utterance. The words are the
+ * transcript split on spaces: `off` and `len` are the byte range of each in the transcript. */
 typedef struct {
     int off, len;
     float start, end; /* seconds from the start of the audio */
 } tstt_word;
 
-/* Seconds per encoder frame: hop (10 ms) times the subsampling factor of the model. */
-float tstt_frame_seconds(const tstt_model *m);
-
 /* tstt_transcribe / tstt_transcribe_chunked that also fill `words` (at most max_words entries; may be NULL when
  * max_words is 0). *n_words (may be NULL) receives the number of words in the transcript, which can exceed max_words,
- * as snprintf's return value can exceed its buffer. The transcript is the same bytes as without words. In the
- * chunked call times are from the start of the whole audio and offsets index the joined transcript.
- * Returns -1 for Cohere models, which have no per-token frame times. */
+ * as snprintf's return value can exceed its buffer. The transcript is the same bytes as without words; a word that
+ * out_cap cuts short is reported with the bytes that fit and the times of the whole word. In the chunked call times
+ * are from the start of the whole audio, offsets index the joined transcript, and the words do not depend on the
+ * thread count. Returns -1 (and an empty transcript) for Cohere models, which have no per-token frame times. */
 int tstt_transcribe_words(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap,
                           tstt_word *words, int max_words, int *n_words);
 int tstt_transcribe_chunked_words(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out,

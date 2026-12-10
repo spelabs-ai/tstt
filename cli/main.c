@@ -11,8 +11,10 @@
  *   --no-fp16      arm64: no f16 GEMM (f16 weights -> f32 at load)
  *   --no-pos-cache recompute the attention position rows per utterance (A/B; same results)
  *   --fast-lstm    TDT: vectorized LSTM sigmoid / tanh (not libm; LSTM state differs in the last bits)
- *   --json         print one JSON object per file: {"text": ..., "words": [{"w": ..., "start": s, "end": s}, ...]} with word
- *                  timestamps in seconds from the model's own alignment (see tstt_word in src/tstt.h)
+ *   --json         print one JSON object per file: {"file": ..., "text": ..., "words": [{"w": ..., "start": s,
+ *                  "end": s}, ...]} with word timestamps in seconds from the model's own alignment (see tstt_word
+ *                  in src/tstt.h); with -l each line also has "id", the list's id. Not for Cohere models (they
+ *                  have no per-token frame times)
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)
  *   -t N           N threads (default 1; results are identical for any N)
  * Timing (model load, total audio, total compute, RTF) goes to stderr. Compute time excludes WAV file I/O. */
@@ -60,7 +62,7 @@ static void json_str(const char *s, size_t n) {
 
 /* --json: the transcript and its words. The buffers are sized from the audio (at most 160 bytes
  * per second, and a word needs a character and a space), so a long file is not cut off at sizeof text. */
-static int run_json(tstt_model *m, const char *path, const float *a, int n, double *compute) {
+static int run_json(tstt_model *m, const char *id, const char *path, const float *a, int n, double *compute) {
     const size_t cap = (size_t)n / 100 + 1024; /* as in the chunk workers: multi-byte UTF-8 safe */
     char *buf = (char *)malloc(cap);
     tstt_word *w = (tstt_word *)malloc(sizeof *w * (cap / 2 + 1));
@@ -74,7 +76,11 @@ static int run_json(tstt_model *m, const char *path, const float *a, int n, doub
     if (r < 0) fprintf(stderr, "%s: transcription failed (invalid samples or out of memory)\n", path);
     else {
         if (nw > (int)(cap / 2 + 1)) nw = (int)(cap / 2 + 1);
-        printf("{\"text\":");
+        putchar('{'); /* the id and the file first, so a line can be matched to its input without parsing the words */
+        if (id) { printf("\"id\":"); json_str(id, strlen(id)); putchar(','); }
+        printf("\"file\":");
+        json_str(path, strlen(path));
+        printf(",\"text\":");
         json_str(buf, (size_t)r);
         printf(",\"words\":[");
         for (int i = 0; i < nw; i++) {
@@ -96,7 +102,7 @@ static int run(tstt_model *m, const char *id, const char *path) {
     if (tstt_read_wav(path, &a, &n) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
     if (use_json) {
         double compute = 0;
-        const int e = run_json(m, path, a, n, &compute);
+        const int e = run_json(m, id, path, a, n, &compute);
         total_compute += compute;
         total_audio += n / 16000.0;
         free(a);
@@ -160,6 +166,14 @@ int main(int argc, char **argv) {
     if (lang && tstt_set_language(m, lang) != 0) { fprintf(stderr, "tstt: unsupported language '%s'\n", lang); tstt_free(m); return 1; }
     if (mode && tstt_set_mode(m, mode) != 0) { fprintf(stderr, "tstt: unsupported mode '%s'\n", mode); tstt_free(m); return 1; }
     if (threads > 1) threads = tstt_set_threads(m, threads);
+    if (use_json) { /* the words call refuses a Cohere model whatever the audio: say why once, not per file */
+        char none[1];
+        if (tstt_transcribe_words(m, NULL, 0, none, sizeof none, NULL, 0, NULL) < 0) {
+            fprintf(stderr, "tstt: --json: word timestamps are not supported for Cohere models\n");
+            tstt_free(m);
+            return 1;
+        }
+    }
     int err = 0;
     if (list) {
         FILE *f = fopen(list, "r");

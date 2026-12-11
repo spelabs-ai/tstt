@@ -79,6 +79,47 @@ for spec in "$T/tiny.f32.tstt:$T/wav/float32_1s.wav" "$T/tiny.q8.tstt:$T/wav/flo
     nth=$((nth + 1))
 done
 echo "threads: $nth models, all activations and transcripts bit-identical for -t 1/2/3"
+# 4b. long audio decoded in batches: the deterministic batch-chain tiny model transcribes the two spans of this
+#     40 s file in different numbers of decoder steps (the 100 ms silence at t = 30 s pins the quiet-point split).
+#     B=1 and B=8 must produce the same bytes at every thread count, including as slots drop out of the batch.
+if [ "$has_cohere" -eq 1 ]; then
+    $PY - "$T/wav/longbatch.wav" "$T/wav/longempty.wav" <<'EOF' || { echo "FAIL: building the long WAV"; fail=1; }
+import math, struct, sys, wave
+sr = 16000
+def tone(n, f, amp):
+    return [amp * math.sin(2 * math.pi * f * i / sr) for i in range(n)]
+def write(path, samples):
+    for i in range(30 * sr, 30 * sr + 1600):
+        samples[i] = 0.0
+    pcm = b"".join(struct.pack("<h", int(x * 32767)) for x in samples)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(pcm)
+write(sys.argv[1], tone(30 * sr, 160, 0.3) + tone(10 * sr, 880, 0.5))
+write(sys.argv[2], tone(30 * sr, 160, 0.3) + tone(10 * sr, 110, 0.5))
+EOF
+    for t in 1 2 3; do
+        for B in 1 8; do
+            run build/asan/tstt-cohere-b$B -t $t -m "$T/tinycoherebatch.f32.tstt" "$T/wav/longbatch.wav" ||
+                { echo "FAIL: long audio batch $B -t $t"; fail=1; }
+            grep -v '^\[tstt\]' "$T/out.txt" > "$T/long.$B.$t.txt"
+        done
+        cmp -s "$T/long.1.$t.txt" "$T/long.8.$t.txt" || { echo "FAIL: long audio batch 8 differs from 1 at -t $t"; fail=1; }
+        if [ $t -gt 1 ]; then
+            cmp -s "$T/long.1.1.txt" "$T/long.1.$t.txt" || { echo "FAIL: long audio batch 1 differs at -t $t"; fail=1; }
+        fi
+    done
+    if [ ! -s "$T/long.1.1.txt" ]; then echo "FAIL: long audio transcript is empty"; fail=1; fi
+    for B in 1 8; do
+        run build/asan/tstt-cohere-b$B -m "$T/tinycoherebatch.f32.tstt" "$T/wav/longempty.wav" ||
+            { echo "FAIL: long audio trailing-empty batch $B"; fail=1; }
+        grep -v '^\[tstt\]' "$T/out.txt" > "$T/longempty.$B.txt"
+    done
+    cmp -s "$T/longempty.1.txt" "$T/longempty.8.txt" || { echo "FAIL: trailing-empty audio batch 8 differs from 1"; fail=1; }
+    $PY -c 'import sys; b = open(sys.argv[1], "rb").read(); sys.exit(1 if not b or b.endswith((b" ", b" \n")) else 0)' \
+        "$T/longempty.1.txt" || { echo "FAIL: trailing-empty span leaves a trailing space"; fail=1; }
+    echo "long audio: 40 s WAV (2 spans ending at different steps) identical for batch 1/8 and -t 1/2/3"
+fi
 # 5. stored row sums (tools/add_rowsums.py; read only by the x86 AVX-VNNI table, elsewhere ignored): same activations
 #    as the plain file; loader mutations; a sum out of range must be rejected (exit 1, no sanitizer report)
 nrs=0

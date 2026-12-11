@@ -1548,10 +1548,8 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
 }
 
 int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap) {
-#ifdef TSTT_COHERE
-    if (m && m->cohere && n_samples > 35 * 16000)
-        return tstt_transcribe_chunked(m, audio, n_samples, 30.0f, out, out_cap);
-#endif
+    /* Cohere models split long audio themselves, at the reference's quiet points (src/cohere.inc); the generic
+     * 30 s chunker stays available through tstt_transcribe_chunked / the CLI's --chunk. */
     return tstt_transcribe_state(m, m ? m->def : NULL, audio, n_samples, out, out_cap);
 }
 

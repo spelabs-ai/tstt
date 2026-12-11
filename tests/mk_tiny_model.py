@@ -144,7 +144,7 @@ for fc, tdt, stem in ((False, False, "tiny"), (True, False, "tinyfc"), (True, Tr
         write(os.path.join(out, f"{stem}.{q}.tstt"), q, T, C, fc, tdt)
 
 
-def write_cohere(path, quant):
+def write_cohere(path, quant, batch_chain=False):
     Le, de, He, dke, dffe, ksz, Cc, nmel = 2, 32, 2, 16, 32, 5, 16, 32
     Ld, dd, Hd, Hkv, dkd, dffd, Vc, maxlen = 1, 32, 2, 1, 16, 32, 32, 32
     T = []
@@ -192,6 +192,37 @@ def write_cohere(path, quant):
         T.append((o + "m.down.w", mat(dd, dffd), True))
     T.append(("d.final_ln", vec(dd, 0.1, 1.0), False))
     T.append(("d.emb.w", mat(Vc, dd), "q8"))
+
+    if batch_chain:
+        def zeroed(a):
+            return [[0.0] * len(a[0]) for _ in a] if isinstance(a[0], list) else [0.0] * len(a)
+        zero_names = [
+            "sub.conv0.b", "sub.dw2.b", "sub.pw2.b", "sub.dw3.b", "sub.pw3.b", "sub.out.b",
+            "d0.s.q.w", "d0.s.k.w", "d0.s.v.w", "d0.s.o.w",
+            "d0.x.q.w", "d0.x.k.w", "d0.m.gate.w", "d0.m.up.w", "d0.m.down.w",
+        ]
+        for li in range(Le):
+            o = f"e{li}."
+            for fi in ("1", "2"):
+                zero_names += [o + f"ffn{fi}.gate.w", o + f"ffn{fi}.gate.b", o + f"ffn{fi}.up.w",
+                               o + f"ffn{fi}.up.b", o + f"ffn{fi}.down.w", o + f"ffn{fi}.down.b"]
+            zero_names += [o + "att.q.w", o + "att.k.w", o + "att.v.w", o + "att.o.w", o + "att.o.b",
+                           o + "conv.pw1.w", o + "conv.pw1.b", o + "conv.dw.w", o + "conv.dw.b",
+                           o + "conv.pw2.w", o + "conv.pw2.b"]
+        emb = [[0.0] * dd for _ in range(Vc)]
+        chain = [16, 17, 18, 19, 20, 21, 3]
+        theta = math.radians(20)
+        for i, tok in enumerate(chain):
+            amp = 1.08 ** i
+            emb[tok][0] = amp * math.cos(i * theta)
+            emb[tok][1] = amp * math.sin(i * theta)
+        emb[9] = [0.05 * x for x in emb[chain[1]]]
+        emb[10] = [0.05 * x for x in emb[chain[1]]]
+        for i, (name, a, q) in enumerate(T):
+            if name in zero_names:
+                T[i] = (name, zeroed(a), q)
+            elif name == "d.emb.w":
+                T[i] = (name, emb, q)
 
     cvocab = ["<unk>", "<|nospeech|>", "<pad>", "<|endoftext|>", "<|startoftranscript|>", "<|pnc|>",
               "<|startofcontext|>", "<|verbatim|>", "<|clean|>", "<|unklang|>", "<|en|>", "<|ja|>",
@@ -255,4 +286,5 @@ def write_cohere(path, quant):
 
 for q in ("f32", "q8", "q4", "f16"):
     write_cohere(os.path.join(out, f"tinycohere.{q}.tstt"), q)
+write_cohere(os.path.join(out, "tinycoherebatch.f32.tstt"), "f32", True)
 print(f"wrote {out}/tiny*, tinyfc*, tinytdt*, and tinycohere.{{f32,q8,q4,f16}}.tstt")

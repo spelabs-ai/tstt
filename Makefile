@@ -153,6 +153,14 @@ build/asan/%.o: src/%.c $(HDRS)
 	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $(DISPATCH) $(COHERE_DEF) -c $< -o $@
 build/asan/tstt: cli/main.c $(SERVE_SRC) $(SERVE_HDRS) $(ASAN_LIB)
 	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) cli/main.c $(SERVE_SRC) $(ASAN_LIB) $(LIBS) -o $@
+
+# Batch-size variants of the same ASan binary for the long-audio bit-identity test (no env vars in the library).
+build/asan/model_b%.o: src/model.c $(HDRS)
+	@mkdir -p build/asan
+	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $(DISPATCH) $(COHERE_DEF) -UCOHERE_DEC_BATCH -DCOHERE_DEC_BATCH=$* -c src/model.c -o $@
+build/asan/tstt-cohere-b%: cli/main.c $(SERVE_SRC) $(SERVE_HDRS) $(filter-out build/asan/model.o,$(ASAN_LIB)) build/asan/model_b%.o
+	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) cli/main.c $(SERVE_SRC) $(filter-out build/asan/model.o,$(ASAN_LIB)) build/asan/model_b$*.o $(LIBS) -o $@
+.SECONDARY: build/asan/model_b1.o build/asan/model_b8.o
 build/asan/test_serve: tests/test_serve.c cli/ws.c cli/segmenter.c $(SERVE_HDRS)
 	@mkdir -p build/asan
 	$(CC) $(CFLAGS) $(SAN) tests/test_serve.c cli/ws.c cli/segmenter.c -lm -o $@
@@ -162,7 +170,7 @@ build/asan/test_kernels: tests/test_kernels.c $(ASAN_KOBJ) build/asan/dispatch.o
 	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $^ $(LIBS) -o $@
 
 test: build/tstt build/test_kernels build/test_loader build/asan/tstt build/asan/test_loader build/asan/test_kernels \
-      build/test_serve build/asan/test_serve
+      build/asan/tstt-cohere-b1 build/asan/tstt-cohere-b8 build/test_serve build/asan/test_serve
 	./build/test_kernels
 	./build/asan/test_kernels
 	./build/test_serve

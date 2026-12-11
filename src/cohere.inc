@@ -11,6 +11,17 @@
 #define COHERE_SUB_STRIP 16
 #define COHERE_ATTN_QB   32
 #define COHERE_NPROMPT   6
+#ifndef COHERE_DEC_BATCH
+#ifdef __wasm__
+#define COHERE_DEC_BATCH 1 /* WASM / small-device memory is precious; desktop uses 8 */
+#else
+#define COHERE_DEC_BATCH 8 /* spans decoded together in one decoder step */
+#endif
+#endif
+#define COHERE_MAX_B     64 /* hard cap on COHERE_DEC_BATCH (the arena grows with it) */
+#define COHERE_CLIP_SAMPLES       (COHERE_MAX_CLIP_S * 16000)
+#define COHERE_SPLIT_OVERLAP_SAMPLES (5 * 16000)
+#define COHERE_ENERGY_WINDOW_SAMPLES 1600
 
 static inline size_t cohere_al64(size_t n) { return (n + 63) & ~(size_t)63; }
 
@@ -109,7 +120,6 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
     c->unklang_id = (int)u[29];
     c->rms_eps_enc = fl[0]; c->rms_eps_dec = fl[1]; c->rope_theta_enc = fl[2]; c->rope_theta_dec = fl[3];
     c->n_langs = (int)n_langs;
-
     /* Validate all hyperparameters and cross-check header mirror */
     if (c->L_enc < 1 || c->L_enc > COHERE_MAX_ENC_L || c->L_dec < 1 || c->L_dec > COHERE_MAX_DEC_L ||
         c->H_enc < 1 || c->dk_enc < 16 || c->dk_enc > COHERE_MAX_DK || c->dk_enc % 16 || c->d_enc != c->H_enc * c->dk_enc || c->d_enc > 4096 ||
@@ -585,6 +595,7 @@ typedef struct {
     float *out, *scr;
     int T, dk, stride_kv; /* stride_kv: number of time slots per KV head */
     int kv_groups;
+    int scr_stride;      /* scores row per thread: a fixed max_kv_t, so rows never overlap across jobs */
 } datt_job_t;
 
 static void dec_attn_head(void *a, int hd, int th) {
@@ -593,7 +604,7 @@ static void dec_attn_head(void *a, int hd, int th) {
     const float *qh = j->q + (size_t)hd * dk;
     const float *khp = j->k + (size_t)kh * j->stride_kv * dk;
     const float *vhp = j->v + (size_t)kh * j->stride_kv * dk;
-    float *scores = j->scr + (size_t)th * j->stride_kv;
+    float *scores = j->scr + (size_t)th * j->scr_stride;
     float *oh = j->out + (size_t)hd * dk;
     float mx = -1e30f;
     for (int t = 0; t < T; t++) {
@@ -771,7 +782,7 @@ static int cohere_no_space_join(const tstt_state *st, const char *joined_sample)
  *     D: [self_k, self_v, d_cos, d_sin, dx, dh, dtmp, dq, dk, dv, datt, dmg, dmu, dscr, logits, gen_toks]
  */
 typedef struct {
-    int Tm, T, Tp, max_len, NT;
+    int Tm, T, Tp, max_len, NT, B; /* B: decoder slots decoded together (1 unless long audio is batched) */
     size_t cross_k, cross_v, x;
     size_t mel, mscr, s1, s2, s3, s4, dw_tmp3;
     size_t h, tmp, g1, g2, q, k, v, hq, hk, hvt, eS, eA, eO, e_cos, e_sin;
@@ -780,10 +791,10 @@ typedef struct {
     size_t total;
 } cohere_layout_t;
 
-static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, cohere_layout_t *lo) {
+static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, int B, cohere_layout_t *lo) {
     const cohere_model_t *c = m->cohere;
     memset(lo, 0, sizeof *lo);
-    if (n_samples > COHERE_MAX_CLIP_S * 16000) return -1;
+    if (n_samples > COHERE_CLIP_SAMPLES || B < 1) return -1;
     const int Tm = tstt_mel_frames_cohere(n_samples);
     if (Tm == 0) return 0;
     const int T1 = (Tm - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T = (T2 - 1) / 2 + 1;
@@ -799,12 +810,13 @@ static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, cohere_
     const int max_len = c->max_length;
     const int max_kv_t = T > max_len ? T : max_len;
 
-    lo->Tm = Tm; lo->T = T; lo->Tp = Tp; lo->max_len = max_len; lo->NT = NT;
+    lo->Tm = Tm; lo->T = T; lo->Tp = Tp; lo->max_len = max_len; lo->NT = NT; lo->B = B;
+    const int rows = B > COHERE_NPROMPT ? B : COHERE_NPROMPT; /* decoder rows per step */
     const size_t F = sizeof(float);
     uint64_t regP = 0, regX = 0, regA = 0, regB = 0, regC = 0, regD = 0;
 #define ADD(acc, field, bytes) do { lo->field = (size_t)(bytes); (acc) += cohere_al64(lo->field); } while (0)
-    ADD(regP, cross_k, (uint64_t)c->L_dec * Hd * T * dkd * F);
-    ADD(regP, cross_v, (uint64_t)c->L_dec * Hd * T * dkd * F);
+    ADD(regP, cross_k, (uint64_t)B * c->L_dec * Hd * T * dkd * F);
+    ADD(regP, cross_v, (uint64_t)B * c->L_dec * Hd * T * dkd * F);
 
     ADD(regX, x,       (uint64_t)T * de * F);
 
@@ -839,22 +851,22 @@ static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, cohere_
     ADD(regC, cv_tmp,  (uint64_t)T * dd * F);
 
     /* D: decoder (overlays x + max(A, B, C) once cross_k/v are filled; 6-row prompt prefill buffers) */
-    ADD(regD, self_k,  (uint64_t)c->L_dec * Hkv * max_len * dkd * F);
-    ADD(regD, self_v,  (uint64_t)c->L_dec * Hkv * max_len * dkd * F);
+    ADD(regD, self_k,  (uint64_t)B * c->L_dec * Hkv * max_len * dkd * F);
+    ADD(regD, self_v,  (uint64_t)B * c->L_dec * Hkv * max_len * dkd * F);
     ADD(regD, d_cos,   (uint64_t)max_len * (dkd / 2) * F);
     ADD(regD, d_sin,   (uint64_t)max_len * (dkd / 2) * F);
-    ADD(regD, dx,      (uint64_t)COHERE_NPROMPT * dd * F);
-    ADD(regD, dh,      (uint64_t)COHERE_NPROMPT * dd * F);
-    ADD(regD, dtmp,    (uint64_t)COHERE_NPROMPT * dd * F);
-    ADD(regD, dq,      (uint64_t)COHERE_NPROMPT * dd * F);
-    ADD(regD, dk,      (uint64_t)COHERE_NPROMPT * Hkv * dkd * F);
-    ADD(regD, dv,      (uint64_t)COHERE_NPROMPT * Hkv * dkd * F);
-    ADD(regD, datt,    (uint64_t)COHERE_NPROMPT * dd * F);
-    ADD(regD, dmg,     (uint64_t)COHERE_NPROMPT * dfd * F);
-    ADD(regD, dmu,     (uint64_t)COHERE_NPROMPT * dfd * F);
+    ADD(regD, dx,      (uint64_t)rows * dd * F);
+    ADD(regD, dh,      (uint64_t)rows * dd * F);
+    ADD(regD, dtmp,    (uint64_t)rows * dd * F);
+    ADD(regD, dq,      (uint64_t)rows * dd * F);
+    ADD(regD, dk,      (uint64_t)rows * Hkv * dkd * F);
+    ADD(regD, dv,      (uint64_t)rows * Hkv * dkd * F);
+    ADD(regD, datt,    (uint64_t)rows * dd * F);
+    ADD(regD, dmg,     (uint64_t)rows * dfd * F);
+    ADD(regD, dmu,     (uint64_t)rows * dfd * F);
     ADD(regD, dscr,    (uint64_t)NT * max_kv_t * F);
-    ADD(regD, logits,  (uint64_t)c->V * F);
-    ADD(regD, gen_toks,(uint64_t)max_len * sizeof(int));
+    ADD(regD, logits,  (uint64_t)B * c->V * F);
+    ADD(regD, gen_toks,(uint64_t)B * max_len * sizeof(int));
 #undef ADD
     uint64_t abc = regA > regB ? regA : regB;
     if (regC > abc) abc = regC;
@@ -867,7 +879,19 @@ static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, cohere_
 
 static size_t cohere_arena_bytes(const tstt_model *m, int n_samples, int threads) {
     cohere_layout_t lo;
-    return cohere_plan(m, n_samples, threads, &lo) == 1 ? lo.total : 0;
+    return cohere_plan(m, n_samples, threads, 1, &lo) == 1 ? lo.total : 0;
+}
+
+/* Grow the work arena without losing the old one when malloc fails; caller-provided arenas are fixed. */
+static int cohere_arena_ensure(tstt_state *st, size_t total) {
+    if (total <= st->arena_cap) return 0;
+    if (st->arena_ext) return -1;
+    uint8_t *p = (uint8_t *)malloc(total + 64);
+    if (!p) return -1;
+    free(st->arena);
+    st->arena = p;
+    st->arena_cap = total;
+    return 0;
 }
 
 typedef struct { const tstt_model *m; const float *audio; int L, Tm, chunk; float *mel, *scr; } cmeljob_t;
@@ -878,38 +902,21 @@ static void cmel_task(void *a, int task, int th) {
                             t0, t1, j->mel, j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
 }
 
-static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples,
-                                   char *out, size_t out_cap) {
+/* Front-end, subsampling, encoder and cross-attention K/V of one span. x is Region X; the encoder scratch
+ * overlays it from base_enc (the arena address just past x). cross_k / cross_v are this span's blocks in Region P. */
+static int cohere_encode_span(const tstt_model *m, tstt_state *st, const float *audio, int n_samples,
+                              const cohere_layout_t *lo, float *x, uint8_t *base_enc,
+                              float *cross_k, float *cross_v) {
     const cohere_model_t *c = m->cohere;
-    cohere_layout_t lo;
-    const int lr = cohere_plan(m, n_samples, st->nthreads, &lo);
-    if (lr <= 0) return lr;
-    if (lo.total > st->arena_cap) {
-        if (st->arena_ext) return -1;
-        uint8_t *p = (uint8_t *)malloc(lo.total + 64);
-        if (!p) return -1;
-        free(st->arena);
-        st->arena = p;
-        st->arena_cap = lo.total;
-    }
-    uint8_t *ap = (uint8_t *)(((uintptr_t)st->arena + 63) & ~(uintptr_t)63);
-#ifdef TSTT_POISON_ARENA
-    memset(ap, 0xff, lo.total);
-#endif
-#define CV(field) (float *)carve(&ap, lo.field)
-    /* Persistent Region P: cross-KV */
-    float *cross_k = CV(cross_k), *cross_v = CV(cross_v);
-    uint8_t *const r_after_p = ap;
-    /* Region X: encoder hidden states x */
-    float *x = CV(x);
-    uint8_t *const r_after_x = ap;
-
-    const int Tm = lo.Tm, T = lo.T, Tp = lo.Tp, de = c->d_enc, He = c->H_enc;
-    const int dd = c->d_dec, Hd = c->H_dec, Hkv = c->H_kv_dec, dkd = c->dk_dec, dfd = c->dff_dec;
+    const int Tm = tstt_mel_frames_cohere(n_samples);
+    const int T1 = (Tm - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T = (T2 - 1) / 2 + 1;
+    const int Tp = (T + 3) & ~3;
+    const int de = c->d_enc, He = c->H_enc, Hd = c->H_dec, dkd = c->dk_dec;
+    uint8_t *ap = base_enc;
 #ifdef TSTT_PROFILE
     double _cpt[9] = {0};
 #endif
-    st->err = 0;
+#define CV(field) (float *)carve(&ap, lo->field)
 
     /* 1-2. Front-end & subsampling (Region A) */
     {
@@ -933,7 +940,7 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
     if (st->err) return -1;
 
     /* 3. Encoder (Region B overlays Region A; att aliases h) */
-    ap = r_after_x;
+    ap = base_enc;
     {
         float *h = CV(h), *tmp = CV(tmp), *g1 = CV(g1), *g2 = CV(g2);
         float *q = CV(q), *k = CV(k), *v = CV(v), *att = h;
@@ -998,7 +1005,7 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
     if (st->err) return -1;
 
     /* 4. Precompute cross-attention K/V (Region C overlays Region B; bridge fused) */
-    ap = r_after_x;
+    ap = base_enc;
     const size_t ckv_layer_stride = (size_t)Hd * T * dkd;
     {
         float *ck_tmp = CV(ck_tmp), *cv_tmp = CV(cv_tmp);
@@ -1016,31 +1023,44 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
         }
         CPE(5);
     }
-    if (st->err) return -1;
-
-    /* 5. Autoregressive greedy decoder (Region D overlays x + max(A, B, C)!) */
-    ap = r_after_p;
-    float *self_k = CV(self_k), *self_v = CV(self_v), *d_cos = CV(d_cos), *d_sin = CV(d_sin);
-    float *dx = CV(dx), *dh = CV(dh), *dtmp = CV(dtmp), *dq = CV(dq), *dk = CV(dk), *dv = CV(dv);
-    float *datt = CV(datt), *dmg = CV(dmg), *dmu = CV(dmu), *dscr = CV(dscr), *logits = CV(logits);
-    int *gen_toks = (int *)carve(&ap, lo.gen_toks);
 #undef CV
+    return st->err ? -1 : 0;
+}
 
-    const int lang_tok = st->cohere_lang[0] ? cohere_find_lang(c, st->cohere_lang) : c->unklang_id;
-    const int mode_tok = st->cohere_clean ? c->clean_id : c->verb_id;
-    const int prompt[COHERE_NPROMPT] = {c->start_id, c->ctx_id, c->bos_id, c->pnc_id, mode_tok,
-                                        lang_tok >= 0 ? lang_tok : c->unklang_id};
+typedef struct {
+    const tstt_model *m;
+    tstt_state *st;
+    const cohere_layout_t *lo;
+    float *self_k, *self_v;         /* this span's self-attention cache [L_dec][Hkv][max_len][dkd] */
+    const float *cross_k, *cross_v; /* this span's cross-attention K/V [L_dec][Hd][T][dkd] */
+    int T;                         /* encoder frames of this span */
+    const int *prompt;             /* [COHERE_NPROMPT] */
+    float *d_cos, *d_sin, *dx, *dh, *dq, *dk, *dv, *datt, *dtmp, *dmg, *dmu, *dscr, *logits;
+    int *gen_toks;
+} cohere_pf_t;
 
-    const int max_new = c->max_length - COHERE_NPROMPT;
-    const int total_steps = COHERE_NPROMPT + max_new;
-    rope_build_table(total_steps, dkd, c->rope_theta_dec, d_cos, d_sin);
+/* Prompt prefill of one span (M = COHERE_NPROMPT rows, bit-identical to 6 M=1 steps; the last layer computes only
+ * row 5 after the KV write): fills self-KV positions 0..5, then the LM head of row 5 gives the first token *tok,
+ * stored in gen_toks unless it is EOS (*n_gen = 0 or 1). */
+static void cohere_prefill(cohere_pf_t *p, int *tok, int *n_gen) {
+    const tstt_model *m = p->m;
+    tstt_state *st = p->st;
+    const cohere_model_t *c = m->cohere;
+    const cohere_layout_t *lo = p->lo;
+    const int dd = c->d_dec, Hd = c->H_dec, Hkv = c->H_kv_dec, dkd = c->dk_dec, dfd = c->dff_dec;
+    const int T = p->T, half_d = dkd / 2, kv_groups = Hd / Hkv, kvd = Hkv * dkd;
+    const size_t skv_layer_stride = (size_t)Hkv * lo->max_len * dkd;
+    const size_t ckv_layer_stride = (size_t)Hd * T * dkd;
+    float *dx = p->dx, *dh = p->dh, *dq = p->dq, *dk = p->dk, *dv = p->dv, *datt = p->datt, *dtmp = p->dtmp;
+    float *dmg = p->dmg, *dmu = p->dmu, *dscr = p->dscr;
+    const float *d_cos = p->d_cos, *d_sin = p->d_sin;
+    int ng = 0;
+    int cur_tok = c->eos_id;
+#ifdef TSTT_PROFILE
+    double _cpt[9] = {0};
+#endif
 
-    int n_gen = 0;
-    const int half_d = dkd / 2, kv_groups = Hd / Hkv, kvd = Hkv * dkd;
-    const size_t skv_layer_stride = (size_t)Hkv * lo.max_len * dkd;
-
-    /* 5a. Batched prompt prefill (M = 6, bit-identical to 6 M=1 steps; last layer computes only row 5 after KV write) */
-    for (int p = 0; p < COHERE_NPROMPT; p++) cohere_embed_row(&c->d_emb, prompt[p], dx + (size_t)p * dd);
+    for (int i = 0; i < COHERE_NPROMPT; i++) cohere_embed_row(&c->d_emb, p->prompt[i], dx + (size_t)i * dd);
     for (int li = 0; li < c->L_dec && !st->err; li++) {
         const cohere_dec_layer_t *dl = &c->dec[li];
         const int last_l = (li == c->L_dec - 1);
@@ -1048,35 +1068,36 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
         const int nr = COHERE_NPROMPT - r0;
 
         CPB(6);
-        for (int p = 0; p < COHERE_NPROMPT; p++)
-            rmsnorm_vec(dx + (size_t)p * dd, dd, dl->s_ln, c->rms_eps_dec, dh + (size_t)p * dd);
+        for (int q6 = 0; q6 < COHERE_NPROMPT; q6++)
+            rmsnorm_vec(dx + (size_t)q6 * dd, dd, dl->s_ln, c->rms_eps_dec, dh + (size_t)q6 * dd);
         {
             const mat_t *W[3] = {&dl->s_q, &dl->s_k, &dl->s_v};
             const float *b[3] = {NULL, NULL, NULL};
             float *Y[3] = {dq, dk, dv};
             if (tstt_gemm_multi(&st->ctx, 3, W, b, dh, COHERE_NPROMPT, Y)) st->err = 1;
         }
-        float *sk_l = self_k + (size_t)li * skv_layer_stride;
-        float *sv_l = self_v + (size_t)li * skv_layer_stride;
-        for (int p = 0; p < COHERE_NPROMPT; p++) {
-            const float *cs = d_cos + (size_t)p * half_d;
-            const float *sn = d_sin + (size_t)p * half_d;
-            if (p >= r0) {
+        float *sk_l = p->self_k + (size_t)li * skv_layer_stride;
+        float *sv_l = p->self_v + (size_t)li * skv_layer_stride;
+        for (int q6 = 0; q6 < COHERE_NPROMPT; q6++) {
+            const float *cs = d_cos + (size_t)q6 * half_d;
+            const float *sn = d_sin + (size_t)q6 * half_d;
+            if (q6 >= r0) {
                 for (int hd = 0; hd < Hd; hd++) {
-                    float *qh = dq + (size_t)p * dd + (size_t)hd * dkd;
+                    float *qh = dq + (size_t)q6 * dd + (size_t)hd * dkd;
                     rmsnorm_vec(qh, dkd, dl->s_qn, c->rms_eps_dec, qh);
                     rope_apply(qh, half_d, cs, sn);
                 }
             }
             for (int kh = 0; kh < Hkv; kh++) {
-                float *kdst = sk_l + ((size_t)kh * lo.max_len + p) * dkd;
-                float *vdst = sv_l + ((size_t)kh * lo.max_len + p) * dkd;
-                rmsnorm_vec(dk + (size_t)p * kvd + (size_t)kh * dkd, dkd, dl->s_kn, c->rms_eps_dec, kdst);
+                float *kdst = sk_l + ((size_t)kh * lo->max_len + q6) * dkd;
+                float *vdst = sv_l + ((size_t)kh * lo->max_len + q6) * dkd;
+                rmsnorm_vec(dk + (size_t)q6 * kvd + (size_t)kh * dkd, dkd, dl->s_kn, c->rms_eps_dec, kdst);
                 rope_apply(kdst, half_d, cs, sn);
-                memcpy(vdst, dv + (size_t)p * kvd + (size_t)kh * dkd, sizeof(float) * (size_t)dkd);
+                memcpy(vdst, dv + (size_t)q6 * kvd + (size_t)kh * dkd, sizeof(float) * (size_t)dkd);
             }
-            if (p >= r0) {
-                datt_job_t dj = {dq + (size_t)p * dd, sk_l, sv_l, datt + (size_t)p * dd, dscr, p + 1, dkd, lo.max_len, kv_groups};
+            if (q6 >= r0) {
+                datt_job_t dj = {dq + (size_t)q6 * dd, sk_l, sv_l, datt + (size_t)q6 * dd, dscr, q6 + 1, dkd, lo->max_len,
+                                kv_groups, lo->max_len};
                 for (int hd = 0; hd < Hd; hd++) dec_attn_head(&dj, hd, 0);
             }
         }
@@ -1084,18 +1105,19 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
             st->err = 1;
 
         /* Cross-attention (nr rows: 6 for layers 0..L-2, 1 row (row 5) for final layer) */
-        for (int p = r0; p < COHERE_NPROMPT; p++)
-            rmsnorm_vec(dx + (size_t)p * dd, dd, dl->x_ln, c->rms_eps_dec, dh + (size_t)p * dd);
+        for (int q6 = r0; q6 < COHERE_NPROMPT; q6++)
+            rmsnorm_vec(dx + (size_t)q6 * dd, dd, dl->x_ln, c->rms_eps_dec, dh + (size_t)q6 * dd);
         if (tstt_gemm(&st->ctx, &dl->x_q, NULL, dh + (size_t)r0 * dd, nr, dq + (size_t)r0 * dd)) st->err = 1;
         {
-            const float *ck_l = cross_k + (size_t)li * ckv_layer_stride;
-            const float *cv_l = cross_v + (size_t)li * ckv_layer_stride;
-            for (int p = r0; p < COHERE_NPROMPT; p++) {
+            const float *ck_l = p->cross_k + (size_t)li * ckv_layer_stride;
+            const float *cv_l = p->cross_v + (size_t)li * ckv_layer_stride;
+            for (int q6 = r0; q6 < COHERE_NPROMPT; q6++) {
                 for (int hd = 0; hd < Hd; hd++) {
-                    float *qh = dq + (size_t)p * dd + (size_t)hd * dkd;
+                    float *qh = dq + (size_t)q6 * dd + (size_t)hd * dkd;
                     rmsnorm_vec(qh, dkd, dl->x_qn, c->rms_eps_dec, qh);
                 }
-                datt_job_t dj = {dq + (size_t)p * dd, ck_l, cv_l, datt + (size_t)p * dd, dscr, T, dkd, T, 1};
+                datt_job_t dj = {dq + (size_t)q6 * dd, ck_l, cv_l, datt + (size_t)q6 * dd, dscr, T, dkd, T, 1,
+                                 T > lo->max_len ? T : lo->max_len};
                 if (st->nthreads > 1 && T >= 64) tstt_pool_run(st->ctx.pool, Hd, dec_attn_head, &dj);
                 else for (int hd = 0; hd < Hd; hd++) dec_attn_head(&dj, hd, 0);
             }
@@ -1106,8 +1128,8 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
 
         /* SwiGLU MLP */
         CPB(7);
-        for (int p = r0; p < COHERE_NPROMPT; p++)
-            rmsnorm_vec(dx + (size_t)p * dd, dd, dl->m_ln, c->rms_eps_dec, dh + (size_t)p * dd);
+        for (int q6 = r0; q6 < COHERE_NPROMPT; q6++)
+            rmsnorm_vec(dx + (size_t)q6 * dd, dd, dl->m_ln, c->rms_eps_dec, dh + (size_t)q6 * dd);
         {
             const mat_t *W[2] = {&dl->m_gate, &dl->m_up};
             const float *b[2] = {NULL, NULL};
@@ -1121,126 +1143,399 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
         CPE(7);
     }
 
-    /* First predicted token from prompt row 5 */
-    int cur_tok = c->eos_id;
     if (!st->err) {
         CPB(8);
         rmsnorm_vec(dx + (size_t)(COHERE_NPROMPT - 1) * dd, dd, c->d_final_ln, c->rms_eps_dec, dh);
-        if (tstt_gemm(&st->ctx, &c->d_emb, NULL, dh, 1, logits)) st->err = 1;
+        if (tstt_gemm(&st->ctx, &c->d_emb, NULL, dh, 1, p->logits)) st->err = 1;
         else {
-            dump(m, "d_logits0", logits, (size_t)c->V);
+            dump(m, "d_logits0", p->logits, (size_t)c->V);
             int best = 0;
-            float best_v = logits[0];
+            float best_v = p->logits[0];
             for (int vi = 1; vi < c->V; vi++)
-                if (logits[vi] > best_v) { best_v = logits[vi]; best = vi; }
+                if (p->logits[vi] > best_v) { best_v = p->logits[vi]; best = vi; }
             cur_tok = best;
-            if (best != c->eos_id && n_gen < lo.max_len) gen_toks[n_gen++] = best;
+            if (best != c->eos_id && ng < lo->max_len) p->gen_toks[ng++] = best;
         }
         CPE(8);
     }
+    *tok = cur_tok;
+    *n_gen = ng;
+}
 
-    /* 5b. Autoregressive M=1 decode loop (positions 6..total_steps-1) */
-    for (int pos = COHERE_NPROMPT; pos < total_steps && cur_tok != c->eos_id && !st->err; pos++) {
-        cohere_embed_row(&c->d_emb, cur_tok, dx);
-        const float *cs = d_cos + (size_t)pos * half_d;
-        const float *sn = d_sin + (size_t)pos * half_d;
+/* ------------------------------------------------------------------ batched span decoding
+ * Long audio is split into spans of at most clip samples; up to B spans are decoded together so each decoder
+ * weight is read once per step for all of them (the decoder is memory-bound at M = 1). Every slot keeps its own
+ * cross-attention K/V (Region P) and self-attention cache (a slice of the B-sized Region D arrays), and all
+ * active slots advance one position per step: they all start at COHERE_NPROMPT and stop independently. The
+ * per-row math is exactly the single-span path's, so the transcripts are identical to decoding the spans one at
+ * a time. */
 
-        for (int li = 0; li < c->L_dec && !st->err; li++) {
-            const cohere_dec_layer_t *dl = &c->dec[li];
+typedef struct {
+    int T;                   /* encoder frames of this span (0: span too short, no tokens) */
+    int done, n_gen, cur_tok;
+    float *cross_k, *cross_v; /* this span's [L_dec][Hd][T][dkd] blocks in Region P */
+    float *self_k, *self_v;   /* this span's [L_dec][Hkv][max_len][dkd] slices of Region D */
+    int *gen_toks;           /* [max_len] */
+} cohere_slot_t;
 
-            /* Self-attention (causal GQA with QK-norm + RoPE) */
-            CPB(6);
-            rmsnorm_vec(dx, dd, dl->s_ln, c->rms_eps_dec, dh);
-            {
-                const mat_t *W[3] = {&dl->s_q, &dl->s_k, &dl->s_v};
-                const float *b[3] = {NULL, NULL, NULL};
-                float *Y[3] = {dq, dk, dv};
-                if (tstt_gemm_multi(&st->ctx, 3, W, b, dh, 1, Y)) st->err = 1;
-            }
+typedef struct {
+    const tstt_model *m;
+    tstt_state *st;
+    const cohere_layout_t *lo;
+    float *d_cos, *d_sin, *dx, *dh, *dtmp, *dq, *dk, *dv, *datt, *dmg, *dmu, *dscr, *logits;
+} cohere_decw_t;
+
+typedef struct { datt_job_t *jobs; int nh; } datt_mjob_t;
+static void dec_attn_multi(void *a, int task, int th) {
+    const datt_mjob_t *j = (const datt_mjob_t *)a;
+    dec_attn_head(&j->jobs[task / j->nh], task % j->nh, th);
+}
+
+/* One attention op (all heads) for each of na rows, in one parallel job when it is worth it. */
+static void cohere_attn_rows(tstt_state *st, datt_job_t *jobs, int na, int nh, int Tmin) {
+    if (st->nthreads > 1 && na * nh > 1 && (na > 1 || Tmin >= 64)) {
+        datt_mjob_t j = {jobs, nh};
+        tstt_pool_run(st->ctx.pool, na * nh, dec_attn_multi, &j);
+    } else {
+        for (int r = 0; r < na; r++)
+            for (int hd = 0; hd < nh; hd++) dec_attn_head(&jobs[r], hd, 0);
+    }
+}
+
+/* One decoder step for the na active slots act[0..na): row r of every buffer is slot act[r], all at position pos. */
+static void cohere_dec_step(cohere_decw_t *w, cohere_slot_t *slots, const int *act, int na, int pos) {
+    const tstt_model *m = w->m;
+    tstt_state *st = w->st;
+    const cohere_model_t *c = m->cohere;
+    const cohere_layout_t *lo = w->lo;
+    const int dd = c->d_dec, Hd = c->H_dec, Hkv = c->H_kv_dec, dkd = c->dk_dec, dfd = c->dff_dec;
+    const int half_d = dkd / 2, kv_groups = Hd / Hkv, kvd = Hkv * dkd, max_len = lo->max_len;
+    const int max_kv_t = lo->T > max_len ? lo->T : max_len;
+    const size_t skv_layer_stride = (size_t)Hkv * max_len * dkd;
+    float *dx = w->dx, *dh = w->dh, *dtmp = w->dtmp, *dq = w->dq, *dk = w->dk, *dv = w->dv;
+    float *datt = w->datt, *dmg = w->dmg, *dmu = w->dmu, *dscr = w->dscr;
+    const float *cs = w->d_cos + (size_t)pos * half_d;
+    const float *sn = w->d_sin + (size_t)pos * half_d;
+#ifdef TSTT_PROFILE
+    double _cpt[9] = {0};
+#endif
+
+    for (int li = 0; li < c->L_dec && !st->err; li++) {
+        const cohere_dec_layer_t *dl = &c->dec[li];
+
+        /* Self-attention (causal GQA with QK-norm + RoPE) */
+        CPB(6);
+        for (int r = 0; r < na; r++)
+            rmsnorm_vec(dx + (size_t)r * dd, dd, dl->s_ln, c->rms_eps_dec, dh + (size_t)r * dd);
+        {
+            const mat_t *W[3] = {&dl->s_q, &dl->s_k, &dl->s_v};
+            const float *b[3] = {NULL, NULL, NULL};
+            float *Y[3] = {dq, dk, dv};
+            if (tstt_gemm_multi(&st->ctx, 3, W, b, dh, na, Y)) st->err = 1;
+        }
+        for (int r = 0; r < na; r++) {
+            float *sk_l = slots[act[r]].self_k + (size_t)li * skv_layer_stride;
+            float *sv_l = slots[act[r]].self_v + (size_t)li * skv_layer_stride;
             for (int hd = 0; hd < Hd; hd++) {
-                float *qh = dq + (size_t)hd * dkd;
+                float *qh = dq + (size_t)r * dd + (size_t)hd * dkd;
                 rmsnorm_vec(qh, dkd, dl->s_qn, c->rms_eps_dec, qh);
                 rope_apply(qh, half_d, cs, sn);
             }
-            float *sk_l = self_k + (size_t)li * skv_layer_stride;
-            float *sv_l = self_v + (size_t)li * skv_layer_stride;
             for (int kh = 0; kh < Hkv; kh++) {
-                float *kdst = sk_l + ((size_t)kh * lo.max_len + pos) * dkd;
-                float *vdst = sv_l + ((size_t)kh * lo.max_len + pos) * dkd;
-                rmsnorm_vec(dk + (size_t)kh * dkd, dkd, dl->s_kn, c->rms_eps_dec, kdst);
+                float *kdst = sk_l + ((size_t)kh * max_len + pos) * dkd;
+                float *vdst = sv_l + ((size_t)kh * max_len + pos) * dkd;
+                rmsnorm_vec(dk + (size_t)r * kvd + (size_t)kh * dkd, dkd, dl->s_kn, c->rms_eps_dec, kdst);
                 rope_apply(kdst, half_d, cs, sn);
-                memcpy(vdst, dv + (size_t)kh * dkd, sizeof(float) * (size_t)dkd);
+                memcpy(vdst, dv + (size_t)r * kvd + (size_t)kh * dkd, sizeof(float) * (size_t)dkd);
             }
-            {
-                datt_job_t dj = {dq, sk_l, sv_l, datt, dscr, pos + 1, dkd, lo.max_len, kv_groups};
-                if (st->nthreads > 1 && pos + 1 >= 64) tstt_pool_run(st->ctx.pool, Hd, dec_attn_head, &dj);
-                else for (int hd = 0; hd < Hd; hd++) dec_attn_head(&dj, hd, 0);
-            }
-            if (tstt_gemm_ex(&st->ctx, &dl->s_o, NULL, datt, NULL, 1, dtmp, dx)) st->err = 1;
-
-            /* Cross-attention (MHA with QK-norm, NO RoPE) */
-            rmsnorm_vec(dx, dd, dl->x_ln, c->rms_eps_dec, dh);
-            if (tstt_gemm(&st->ctx, &dl->x_q, NULL, dh, 1, dq)) st->err = 1;
-            for (int hd = 0; hd < Hd; hd++) {
-                float *qh = dq + (size_t)hd * dkd;
-                rmsnorm_vec(qh, dkd, dl->x_qn, c->rms_eps_dec, qh);
-            }
-            {
-                const float *ck_l = cross_k + (size_t)li * ckv_layer_stride;
-                const float *cv_l = cross_v + (size_t)li * ckv_layer_stride;
-                datt_job_t dj = {dq, ck_l, cv_l, datt, dscr, T, dkd, T, 1};
-                if (st->nthreads > 1 && T >= 64) tstt_pool_run(st->ctx.pool, Hd, dec_attn_head, &dj);
-                else for (int hd = 0; hd < Hd; hd++) dec_attn_head(&dj, hd, 0);
-            }
-            if (tstt_gemm_ex(&st->ctx, &dl->x_o, NULL, datt, NULL, 1, dtmp, dx)) st->err = 1;
-            CPE(6);
-
-            /* SwiGLU MLP */
-            CPB(7);
-            rmsnorm_vec(dx, dd, dl->m_ln, c->rms_eps_dec, dh);
-            {
-                const mat_t *W[2] = {&dl->m_gate, &dl->m_up};
-                const float *b[2] = {NULL, NULL};
-                float *Y[2] = {dmg, dmu};
-                if (tstt_gemm_multi(&st->ctx, 2, W, b, dh, 1, Y)) st->err = 1;
-            }
-            m->k->silu(dmg, dfd);
-            for (int i = 0; i < dfd; i++) dmg[i] *= dmu[i];
-            if (tstt_gemm_ex(&st->ctx, &dl->m_down, NULL, dmg, NULL, 1, dtmp, dx)) st->err = 1;
-            CPE(7);
         }
-
-        /* LM head (tied d_emb) + greedy argmax */
-        CPB(8);
-        rmsnorm_vec(dx, dd, c->d_final_ln, c->rms_eps_dec, dh);
-        if (tstt_gemm(&st->ctx, &c->d_emb, NULL, dh, 1, logits)) { st->err = 1; break; }
-        int best = 0;
-        float best_v = logits[0];
-        for (int vi = 1; vi < c->V; vi++)
-            if (logits[vi] > best_v) { best_v = logits[vi]; best = vi; }
-        CPE(8);
-
-        if (best == c->eos_id) break;
-        if (n_gen < lo.max_len) gen_toks[n_gen++] = best;
-
-        /* Conservative runaway-hallucination guard (24 identical tokens or 8 consecutive period-4 repeats) */
-        if (n_gen >= 24) {
-            int same1 = 1;
-            for (int r = 1; r < 24; r++) if (gen_toks[n_gen - 1 - r] != best) { same1 = 0; break; }
-            if (same1) { n_gen -= 23; break; }
+        {
+            datt_job_t jobs[COHERE_MAX_B];
+            for (int r = 0; r < na; r++)
+                jobs[r] = (datt_job_t){dq + (size_t)r * dd, slots[act[r]].self_k + (size_t)li * skv_layer_stride,
+                                      slots[act[r]].self_v + (size_t)li * skv_layer_stride, datt + (size_t)r * dd,
+                                      dscr, pos + 1, dkd, max_len, kv_groups, max_kv_t};
+            cohere_attn_rows(st, jobs, na, Hd, pos + 1);
         }
-        if (n_gen >= 32) {
-            int same4 = 1;
-            for (int r = 0; r < 28; r++) if (gen_toks[n_gen - 1 - r] != gen_toks[n_gen - 5 - r]) { same4 = 0; break; }
-            if (same4) { n_gen -= 28; break; }
+        if (tstt_gemm_ex(&st->ctx, &dl->s_o, NULL, datt, NULL, na, dtmp, dx)) st->err = 1;
+
+        /* Cross-attention (MHA with QK-norm, NO RoPE; each row over its span's encoder frames) */
+        for (int r = 0; r < na; r++)
+            rmsnorm_vec(dx + (size_t)r * dd, dd, dl->x_ln, c->rms_eps_dec, dh + (size_t)r * dd);
+        if (tstt_gemm(&st->ctx, &dl->x_q, NULL, dh, na, dq)) st->err = 1;
+        {
+            datt_job_t jobs[COHERE_MAX_B];
+            int Tmin = slots[act[0]].T;
+            for (int r = 0; r < na; r++) {
+                const cohere_slot_t *s = &slots[act[r]];
+                const size_t stride = (size_t)Hd * s->T * dkd;
+                if (s->T < Tmin) Tmin = s->T;
+                for (int hd = 0; hd < Hd; hd++) {
+                    float *qh = dq + (size_t)r * dd + (size_t)hd * dkd;
+                    rmsnorm_vec(qh, dkd, dl->x_qn, c->rms_eps_dec, qh);
+                }
+                jobs[r] = (datt_job_t){dq + (size_t)r * dd, s->cross_k + (size_t)li * stride,
+                                      s->cross_v + (size_t)li * stride, datt + (size_t)r * dd,
+                                      dscr, s->T, dkd, s->T, 1, max_kv_t};
+            }
+            cohere_attn_rows(st, jobs, na, Hd, Tmin);
         }
-        cur_tok = best;
+        if (tstt_gemm_ex(&st->ctx, &dl->x_o, NULL, datt, NULL, na, dtmp, dx)) st->err = 1;
+        CPE(6);
+
+        /* SwiGLU MLP */
+        CPB(7);
+        for (int r = 0; r < na; r++)
+            rmsnorm_vec(dx + (size_t)r * dd, dd, dl->m_ln, c->rms_eps_dec, dh + (size_t)r * dd);
+        {
+            const mat_t *W[2] = {&dl->m_gate, &dl->m_up};
+            const float *b[2] = {NULL, NULL};
+            float *Y[2] = {dmg, dmu};
+            if (tstt_gemm_multi(&st->ctx, 2, W, b, dh, na, Y)) st->err = 1;
+        }
+        m->k->silu(dmg, na * dfd);
+        for (int i = 0; i < na * dfd; i++) dmg[i] *= dmu[i];
+        if (tstt_gemm_ex(&st->ctx, &dl->m_down, NULL, dmg, NULL, na, dtmp, dx)) st->err = 1;
+        CPE(7);
     }
-    if (st->err) {
+
+    /* LM head (tied d_emb): one row of logits per slot */
+    CPB(8);
+    for (int r = 0; r < na; r++)
+        rmsnorm_vec(dx + (size_t)r * dd, dd, c->d_final_ln, c->rms_eps_dec, dh + (size_t)r * dd);
+    if (tstt_gemm(&st->ctx, &c->d_emb, NULL, dh, na, w->logits)) st->err = 1;
+    CPE(8);
+}
+
+/* Spans decoded together, capped to the compile-time batch size. */
+static int cohere_dec_batch(void) {
+    if (COHERE_DEC_BATCH < 1) return 1;
+    return COHERE_DEC_BATCH > COHERE_MAX_B ? COHERE_MAX_B : COHERE_DEC_BATCH;
+}
+
+/* Decode spans [0, nb) and append their texts in order. Each iteration uses the largest group size that fits the
+ * caller-provided arena, or the largest whose larger heap arena can actually be allocated; B=1 is exactly the same
+ * decoder path, so memory pressure degrades to sequential spans without changing the transcript. *pos is the output
+ * length and *sep the separator decision (-1 undecided, 0 no space, 1 space). Returns 0 on success, -1 on error. */
+static int cohere_transcribe_group(const tstt_model *m, tstt_state *st, const float *audio, const int *span,
+                                   int nb, char *out, size_t out_cap, size_t *pos, int *sep) {
+    const cohere_model_t *c = m->cohere;
+    const int Bmax = cohere_dec_batch();
+    int done = 0;
+    st->err = 0;
+    while (done < nb) {
+        /* Too-short spans produce no frames and no text; skipping them here cannot affect the separators. */
+        while (done < nb && tstt_mel_frames_cohere(span[done + 1] - span[done]) == 0) done++;
+        if (done >= nb) break;
+        const int *sp = span + done;
+        const int rem = nb - done, limit = rem < Bmax ? rem : Bmax;
+        cohere_layout_t lo;
+        int B = 0;
+        for (int cand = limit; cand >= 1; cand--) {
+            int max_n = 0;
+            for (int b = 0; b < cand; b++) {
+                const int n = sp[b + 1] - sp[b];
+                if (n > max_n) max_n = n;
+            }
+            if (cohere_plan(m, max_n, st->nthreads, cand, &lo) == 1 && cohere_arena_ensure(st, lo.total) == 0) {
+                B = cand;
+                break;
+            }
+        }
+        if (B < 1) return -1;
+
+        uint8_t *ap = (uint8_t *)(((uintptr_t)st->arena + 63) & ~(uintptr_t)63);
+#ifdef TSTT_POISON_ARENA
+        memset(ap, 0xff, lo.total);
+#endif
+#define CV(field) (float *)carve(&ap, lo.field)
+        /* Persistent Region P: cross-KV, one block per slot */
+        float *cross_k = CV(cross_k), *cross_v = CV(cross_v);
+        uint8_t *const r_after_p = ap;
+        /* Region X: encoder hidden states x (shared by the slots, one at a time) */
+        float *x = CV(x);
+        uint8_t *const r_after_x = ap;
+#undef CV
+
+        const int dd = c->d_dec, Hd = c->H_dec, Hkv = c->H_kv_dec, dkd = c->dk_dec;
+        const int max_len = lo.max_len;
+        const size_t skv_slot_stride = (size_t)c->L_dec * Hkv * max_len * dkd;
+        cohere_slot_t slots[COHERE_MAX_B];
+        memset(slots, 0, sizeof(cohere_slot_t) * (size_t)B);
+
+        /* a. Front-end, encoder and cross-KV of every slot, packed in Region P by its own frame count */
+        size_t off = 0;
+        for (int b = 0; b < B && !st->err; b++) {
+            const int n = sp[b + 1] - sp[b];
+            const int Tm = tstt_mel_frames_cohere(n);
+            slots[b].cross_k = cross_k + off;
+            slots[b].cross_v = cross_v + off;
+            if (Tm == 0) { slots[b].done = 1; continue; }
+            const int T1 = (Tm - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1;
+            slots[b].T = (T2 - 1) / 2 + 1;
+            off += (size_t)c->L_dec * Hd * slots[b].T * dkd;
+            if (cohere_encode_span(m, st, audio + sp[b], n, &lo, x, r_after_x,
+                                   slots[b].cross_k, slots[b].cross_v) < 0) return -1;
+        }
+        if (st->err) return -1;
+
+        /* Region D overlays x + max(A, B, C) once the cross-K/V of all slots are in Region P */
+        ap = r_after_p;
+#define CV(field) (float *)carve(&ap, lo.field)
+        float *self_k = CV(self_k), *self_v = CV(self_v), *d_cos = CV(d_cos), *d_sin = CV(d_sin);
+        float *dx = CV(dx), *dh = CV(dh), *dtmp = CV(dtmp), *dq = CV(dq), *dk = CV(dk), *dv = CV(dv);
+        float *datt = CV(datt), *dmg = CV(dmg), *dmu = CV(dmu), *dscr = CV(dscr), *logits = CV(logits);
+        int *gen_toks = (int *)carve(&ap, lo.gen_toks);
+#undef CV
+
+        const int lang_tok = st->cohere_lang[0] ? cohere_find_lang(c, st->cohere_lang) : c->unklang_id;
+        const int mode_tok = st->cohere_clean ? c->clean_id : c->verb_id;
+        const int prompt[COHERE_NPROMPT] = {c->start_id, c->ctx_id, c->bos_id, c->pnc_id, mode_tok,
+                                            lang_tok >= 0 ? lang_tok : c->unklang_id};
+        const int max_new = c->max_length - COHERE_NPROMPT;
+        const int total_steps = COHERE_NPROMPT + max_new;
+        rope_build_table(total_steps, dkd, c->rope_theta_dec, d_cos, d_sin);
+
+        /* b. Prompt prefill per slot (M = 6 each: a small part of the cost) and its first token */
+        int act[COHERE_MAX_B], na = 0;
+        for (int b = 0; b < B && !st->err; b++) {
+            cohere_slot_t *s = &slots[b];
+            s->self_k = self_k + (size_t)b * skv_slot_stride;
+            s->self_v = self_v + (size_t)b * skv_slot_stride;
+            s->gen_toks = gen_toks + (size_t)b * max_len;
+            if (s->done) continue;
+            cohere_pf_t pf = {m, st, &lo, s->self_k, s->self_v, s->cross_k, s->cross_v, s->T, prompt,
+                              d_cos, d_sin, dx, dh, dq, dk, dv, datt, dtmp, dmg, dmu, dscr, logits, s->gen_toks};
+            cohere_prefill(&pf, &s->cur_tok, &s->n_gen);
+            if (s->cur_tok == c->eos_id) s->done = 1;
+            else act[na++] = b;
+        }
+        if (st->err) return -1;
+
+        /* c. Batched decode: all active slots advance one position per step, finished slots drop out */
+        cohere_decw_t w = {m, st, &lo, d_cos, d_sin, dx, dh, dtmp, dq, dk, dv, datt, dmg, dmu, dscr, logits};
+        for (int pos = COHERE_NPROMPT; pos < total_steps && na > 0 && !st->err; pos++) {
+            for (int r = 0; r < na; r++)
+                cohere_embed_row(&c->d_emb, slots[act[r]].cur_tok, dx + (size_t)r * dd);
+            cohere_dec_step(&w, slots, act, na, pos);
+            if (st->err) break;
+            int keep = 0;
+            for (int r = 0; r < na; r++) {
+                cohere_slot_t *s = &slots[act[r]];
+                const float *lg = logits + (size_t)r * c->V;
+                int best = 0;
+                float best_v = lg[0];
+                for (int vi = 1; vi < c->V; vi++) if (lg[vi] > best_v) { best_v = lg[vi]; best = vi; }
+                if (best == c->eos_id) { s->done = 1; continue; }
+                if (s->n_gen < max_len) s->gen_toks[s->n_gen++] = best;
+                /* The single-span runaway guards, per slot */
+                if (s->n_gen >= 24) {
+                    int same1 = 1;
+                    for (int q = 1; q < 24; q++) if (s->gen_toks[s->n_gen - 1 - q] != best) { same1 = 0; break; }
+                    if (same1) { s->n_gen -= 23; s->done = 1; continue; }
+                }
+                if (s->n_gen >= 32) {
+                    int same4 = 1;
+                    for (int q = 0; q < 28; q++)
+                        if (s->gen_toks[s->n_gen - 1 - q] != s->gen_toks[s->n_gen - 5 - q]) { same4 = 0; break; }
+                    if (same4) { s->n_gen -= 28; s->done = 1; continue; }
+                }
+                s->cur_tok = best;
+                act[keep++] = act[r];
+            }
+            na = keep;
+        }
+        if (st->err) return -1;
+
+        /* d. Decode each slot's tokens and join the texts in span order before moving to the next memory-sized group */
+        for (int b = 0; b < B; b++) {
+            const size_t prev = *pos;
+            if (*pos > 0 && *sep != 0 && *pos + 1 < out_cap) out[(*pos)++] = ' ';
+            int r = 0;
+            if (slots[b].T > 0)
+                r = (int)cohere_decode_tokens(m, slots[b].gen_toks, slots[b].n_gen, out ? out + *pos : NULL,
+                                              out_cap > *pos ? out_cap - *pos : 0);
+            if (r == 0) *pos = prev;
+            else {
+                if (*sep < 0) *sep = !cohere_no_space_join(st, out + *pos);
+                *pos += (size_t)r;
+            }
+        }
+        done += B;
+    }
+    return st->err ? -1 : 0;
+}
+
+/* ------------------------------------------------------------------ long audio: the reference's split
+ * Audio longer than clip - overlap is cut at the start of the quietest energy window in [idx + clip - overlap,
+ * idx + clip) (the reference's _find_split_point_energy), then the spans are transcribed (up to COHERE_DEC_BATCH
+ * at a time in one batched decoder, see above) and the texts are joined like the chunked path does (no space
+ * between Chinese / Japanese, one space otherwise). The reference split constants are fixed at 35 s / 5 s / 1600
+ * samples, so a crafted model file cannot make the clip (and its O(T^2) encoder arena) unbounded. */
+static int cohere_split_point(const float *x, int start, int end) {
+    const int len = end - start, W = COHERE_ENERGY_WINDOW_SAMPLES;
+    if (len <= W) return (start + end) / 2;
+    double best = INFINITY;
+    int q = start;
+    for (int i = 0; i < len - W; i += W) {
+        double s = 0;
+        for (int t = 0; t < W; t++) s += (double)x[start + i + t] * x[start + i + t];
+        const double e = sqrt(s / W);
+        if (e < best) { best = e; q = start + i; }
+    }
+    return q;
+}
+/* span boundaries [s[0], s[1], ...): span i is [s[i], s[i+1]); returns the number of spans (-1 on allocation failure) */
+static int cohere_split_audio(const float *x, int n, int **spans) {
+    const int step = COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES;
+    int cap = n / step + 4, ns = 0;
+    int *s = (int *)malloc(sizeof(int) * (size_t)(cap + 1));
+    if (!s) return -1;
+    s[0] = 0;
+    if (n <= COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES) {
+        s[1] = n;
+        *spans = s;
+        return 1;
+    }
+    int idx = 0;
+    while (idx < n) {
+        if (ns + 2 > cap) {
+            cap *= 2;
+            int *t = (int *)realloc(s, sizeof(int) * (size_t)(cap + 1));
+            if (!t) { free(s); return -1; }
+            s = t;
+        }
+        int sp;
+        if (idx + COHERE_CLIP_SAMPLES >= n) sp = n;
+        else {
+            const int a = idx + COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES, e = idx + COHERE_CLIP_SAMPLES;
+            sp = e <= a ? idx + COHERE_CLIP_SAMPLES : cohere_split_point(x, a, e);
+            if (sp < idx + 1) sp = idx + 1;
+            if (sp > n) sp = n;
+        }
+        s[++ns] = sp;
+        idx = sp;
+    }
+    *spans = s;
+    return ns;
+}
+
+static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples,
+                                   char *out, size_t out_cap) {
+    int *spans = NULL;
+    const int ns = cohere_split_audio(audio, n_samples, &spans);
+    if (ns < 0) return -1;
+    size_t pos = 0;
+    int sep_space = -1; /* -1 = undecided until the first non-empty span */
+    const int err = cohere_transcribe_group(m, st, audio, spans, ns, out, out_cap, &pos, &sep_space) < 0;
+    free(spans);
+    if (err) {
         if (out_cap) out[0] = 0;
         return -1;
     }
-    return (int)cohere_decode_tokens(m, gen_toks, n_gen, out, out_cap);
+    while (pos > 0 && out[pos - 1] == ' ') pos--;
+    if (out_cap) out[pos] = 0;
+    return (int)pos;
 }
 
 #endif /* TSTT_COHERE */

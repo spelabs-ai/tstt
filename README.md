@@ -323,6 +323,11 @@ The details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Languages and audio quality:** Tiny and Accurate are English only; Cohere Transcribe 2 Nano supports 14 languages.
   Accuracy is lower on noisy, accented or telephone audio than on clean read speech.
 - **Greedy decoding** only: no beam search, no language model, no timestamps yet.
+- **Cohere punctuation guard.** On some audio, often audiobooks, Cohere Transcribe 2 Nano drifts into lowercase text
+  with no punctuation that also drops numbers. tstt adds punctuation back when the model goes too long without any, so
+  on that audio its output differs from the reference implementation. Normal speech is unaffected. Pass
+  `--no-style-guard` (`TSTT_FLAG_NO_STYLE_GUARD`) for the plain model output. Numbers the model already skipped are not
+  recovered.
 
 ## Roadmap
 

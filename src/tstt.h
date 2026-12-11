@@ -31,6 +31,8 @@ typedef struct tstt_state tstt_state;
                                         libm expf / tanhf (faster decoding; the LSTM state differs in the last bits) */
 #define TSTT_FLAG_NO_FILE_ROWSUMS 512 /* x86 AVX-VNNI: compute the int8 weight row sums at load even when the file stores
                                         them (tools/add_rowsums.py; A/B measurement; results are the same) */
+#define TSTT_FLAG_NO_STYLE_GUARD 1024 /* Cohere v3: turn off the decoder punctuation guard (src/cohere.inc) and keep the
+                                        model's plain greedy output, as the reference implementation gives it */
 
 /* Load a .tstt file. Weights are memory-mapped (int4 weights are unpacked onto the heap). The file is fully
  * validated (sizes, offsets, shapes against the hyper-parameters); a malformed file returns NULL, never crashes.

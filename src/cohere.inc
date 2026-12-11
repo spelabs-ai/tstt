@@ -1174,9 +1174,11 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
      * more confident, not less. When SG_RUN tokens pass with no punctuation, or the model wants to stop after a long
      * unpunctuated run, go back to the step in the first SG_WIN tokens of that run where a mark scored closest to the
      * winner, emit the mark there and decode on. One mark is enough to pull the decoder back to its normal style.
-     * Normal punctuated speech never triggers it. sg_redo caps the extra decode work at max_len tokens. */
+     * Normal punctuated speech never triggers it. sg_redo caps the extra decode work at max_len tokens.
+     * TSTT_FLAG_NO_STYLE_GUARD (--no-style-guard) turns it off. */
     enum { SG_RUN = 96, SG_WIN = 40, SG_EOS_RUN = 24 };
     const float sg_min_margin = -6.0f;
+    const int sg_on = c->n_marks > 0 && !(m->flags & TSTT_FLAG_NO_STYLE_GUARD);
     int sg_run0 = 0, sg_bj = -1, sg_bt = 0, sg_redo = 0;
     float sg_bm = -INFINITY;
 
@@ -1262,7 +1264,7 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
         CPE(8);
 
         const int at_eos = best == c->eos_id;
-        if (c->n_marks && sg_redo < lo.max_len) {
+        if (sg_on && sg_redo < lo.max_len) {
             int is_mark = 0, mt = c->marks[0];
             float mv = -INFINITY;
             for (int k = 0; k < c->n_marks; k++) {

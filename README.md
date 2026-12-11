@@ -292,7 +292,7 @@ flowchart LR
     C --> D["CTC, TDT, or<br/>Transformer decoder"]
     D --> E["📝 text"]
     M[("model.tstt<br/>memory-mapped")] -.-> C
-    K["CPU check at load:<br/>NEON · dotprod · FP16<br/>AVX2 · AVX-VNNI"] -.-> C
+    K["CPU check at load:<br/>NEON · dotprod · FP16 · SME<br/>AVX2 · AVX-VNNI"] -.-> C
 ```
 
 - **No framework.** A log-mel front end (80-bin NeMo and 128-bin Cohere), the Conformer / FastConformer encoders, and
@@ -302,7 +302,7 @@ flowchart LR
 - **int8 everywhere it matters.** Weights are int8 per output channel; activations are quantized on the fly, and
   even the attention products run in int8. The integer arithmetic is exact, so the speed-ups never change the result.
 - **Runtime CPU dispatch.** The kernels are compiled once per instruction set and the best table is chosen when the
-  model loads, so one portable binary uses `sdot` on Apple silicon and `vpdpbusd` (AVX-VNNI) on recent Intel CPUs.
+  model loads, so one portable binary uses `sdot` / SME `smopa` on Apple M4+ and `vpdpbusd` (AVX-VNNI) on recent Intel CPUs.
 - **Memory-mapped weights.** The `.tstt` file is used in place: loading is a map plus validation, and the OS shares
   the pages between processes.
 - **Deterministic threads.** Work is split so that every output is computed the same way, so transcripts are

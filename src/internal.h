@@ -28,6 +28,8 @@ typedef struct {
     size_t cap;
     uint16_t *xh;
     size_t hcap;
+    int8_t *xp;
+    size_t pcap;
 } qbuf_t;
 
 /* Fused multiply-add where the hardware has it (always on arm64, x86 with -mfma), written out explicitly so the
@@ -105,6 +107,11 @@ typedef struct tstt_kernels {
     /* TDT prediction LSTM cell on the table's exp (TSTT_FLAG_FAST_LSTM; model.c uses libm expf / tanhf otherwise):
      * gates [4H] (i, f, g, o) -> c, h [H] updated in place */
     void (*lstm_cell)(const float *gates, float *c, float *h, int H);
+    /* Optional pre-packed int8 activation path (arm64 SME; NULL elsewhere). pack_q8 packs M rows of row-major
+     * X[M][K] (K % 16 == 0) into ceil(M/16) strips of 16*K bytes ([K/4][16][4] per strip, zero-padded past M).
+     * gemm_q8p computes the exact same result as gemm_q8 for per-channel weights (W->G == W->K, K <= 4096) from pre-packed Xp. */
+    void (*pack_q8)(const int8_t *X, int M, int K, int8_t *xp);
+    void (*gemm_q8p)(const mat_t *W, const float *bias, const int8_t *Xp, const float *xs, int M, float *Y, int n0, int n1);
 } tstt_kernels;
 
 extern const tstt_kernels tstt_kernels_default; /* single-ISA builds */

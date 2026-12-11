@@ -1,9 +1,10 @@
 /* Runtime kernel selection and the GEMM entry point.
  *
- * arm64 (TSTT_DISPATCH_ARM64): kernels.c is built three times, as tstt_kernels_neon (ARMv8.0: vmull/vpadal int8
- *   path), tstt_kernels_dotprod (ARMv8.2 sdot) and tstt_kernels_fp16 (sdot + FP16 vector arithmetic: the f16 GEMM).
- *   The rest of the library is built for plain ARMv8.0, so one binary runs on a Cortex-A53/A72 (Raspberry Pi 3/4)
- *   and uses sdot / f16 FMA where the CPU has them. Without FP16 arithmetic, f16 weights are widened to f32 at load.
+ * arm64 (TSTT_DISPATCH_ARM64): tstt_kernels_neon (ARMv8.0: vmull/vpadal int8), tstt_kernels_dotprod (ARMv8.2
+ *   sdot), tstt_kernels_fp16 (sdot + FP16 arithmetic: the f16 GEMM) and, when the compiler supports it,
+ *   tstt_kernels_sme (Apple M4+ SME int8 GEMM). The rest of the library is built for plain ARMv8.0, so one binary
+ *   runs on a Cortex-A53/A72 (Raspberry Pi 3/4) and uses sdot / f16 FMA / smopa where the CPU has them. Without FP16
+ *   arithmetic, f16 weights are widened to f32 at load.
  * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_vnni (AVX2+FMA+AVX-VNNI), tstt_kernels_avx2 (AVX2+FMA) and
  *   tstt_kernels_base (baseline x86-64, scalar code that the compiler may auto-vectorize with SSE2).
  * Otherwise: the single table tstt_kernels_default, built with whatever flags the compiler was given.
@@ -22,6 +23,9 @@
 
 #if defined(TSTT_DISPATCH_ARM64)
 extern const tstt_kernels tstt_kernels_neon, tstt_kernels_dotprod, tstt_kernels_fp16;
+#ifdef TSTT_HAVE_SME
+extern const tstt_kernels tstt_kernels_sme;
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif defined(__linux__)
@@ -49,10 +53,35 @@ static int cpu_has_fp16(void) { /* FP16 vector arithmetic (FEAT_FP16) */
     return 0;
 #endif
 }
+#ifdef TSTT_HAVE_SME
+static int cpu_has_sme(void) {
+#if defined(__APPLE__)
+    int sme = 0, i8 = 0, svl = 0;
+    size_t n = sizeof sme;
+    if (sysctlbyname("hw.optional.arm.FEAT_SME", &sme, &n, NULL, 0) != 0 || !sme) return 0;
+    n = sizeof i8;
+    if (sysctlbyname("hw.optional.arm.SME_I8I32", &i8, &n, NULL, 0) != 0 || !i8) return 0;
+    n = sizeof svl;
+    return sysctlbyname("hw.optional.arm.sme_max_svl_b", &svl, &n, NULL, 0) == 0 && svl == 64;
+#else
+    return 0; /* Apple-only until the SME path can be tested on Linux hardware */
+#endif
+}
+static const tstt_kernels *const all_tables[] = {&tstt_kernels_neon, &tstt_kernels_dotprod, &tstt_kernels_fp16,
+                                                 &tstt_kernels_sme};
+static int supported(int i) {
+    return i == 0 || (cpu_has_dotprod() && (i == 1 || (cpu_has_fp16() && (i == 2 || cpu_has_sme()))));
+}
+#else
 static const tstt_kernels *const all_tables[] = {&tstt_kernels_neon, &tstt_kernels_dotprod, &tstt_kernels_fp16};
 static int supported(int i) { return i == 0 || (cpu_has_dotprod() && (i == 1 || cpu_has_fp16())); }
+#endif
 const tstt_kernels *tstt_pick_kernels(int flags) {
     if ((flags & TSTT_FLAG_BASELINE_KERNELS) || !cpu_has_dotprod()) return &tstt_kernels_neon;
+#ifdef TSTT_HAVE_SME
+    if (!(flags & (TSTT_FLAG_NO_SME | TSTT_FLAG_NO_FP16)) && cpu_has_fp16() && cpu_has_sme())
+        return &tstt_kernels_sme;
+#endif
     return (!(flags & TSTT_FLAG_NO_FP16) && cpu_has_fp16()) ? &tstt_kernels_fp16 : &tstt_kernels_dotprod;
 }
 
@@ -153,6 +182,7 @@ void tstt_qbuf_free(qbuf_t *qb) {
     free(qb->xq);
     free(qb->xs);
     free(qb->xh);
+    free(qb->xp);
     memset(qb, 0, sizeof *qb);
 }
 
@@ -170,11 +200,12 @@ typedef struct {
     const mat_t *W;
     const float *bias, *X;
     const qbuf_t *qb; /* int8 or f16 weights: the quantized / converted activations; NULL: f32 weights */
-    int M, cols, rows; /* cols: columns per task (a multiple of 16), rows: rows per task (a multiple of 12) */
+    int M, cols, rows; /* cols: columns per task, rows: rows per task */
     int nct;          /* column tasks per row block */
     float *Y;
     int u8;           /* int8: activations stored as x + 128 for gemm_q8u */
     float *acc;       /* optional: acc += Y over the computed columns (the residual add, while Y is in cache) */
+    const int8_t *xp; /* optional: pre-packed activations for k->gemm_q8p */
 } gjob_t;
 
 /* rows [m0, m1) x columns [n0, n1) of one job. Every output is computed the same way for any block (the kernels'
@@ -184,6 +215,7 @@ static void gemm_block(const gjob_t *j, int m0, int m1, int n0, int n1) {
     float *Y = j->Y + (size_t)m0 * N;
     if (j->qb && j->W->h) j->k->gemm_f16(j->W, j->bias, j->qb->xh + (size_t)m0 * K, M, Y, n0, n1);
     else if (j->u8) j->k->gemm_q8u(j->W, j->bias, (const uint8_t *)j->qb->xq + (size_t)m0 * K, j->qb->xs + m0, M, Y, n0, n1);
+    else if (j->xp) j->k->gemm_q8p(j->W, j->bias, j->xp + (size_t)m0 * K, j->qb->xs + m0, M, Y, n0, n1);
     else if (j->qb) j->k->gemm_q8(j->W, j->bias, j->qb->xq + (size_t)m0 * K, j->qb->xs + m0, M, Y, n0, n1);
     else {
 #ifdef TSTT_ACCELERATE
@@ -226,6 +258,37 @@ int tstt_quantize(tstt_ctx *c, const float *X, int M, int K, int u8, qbuf_t *qb)
     return 0;
 }
 
+static int qbuf_reserve_xp(qbuf_t *qb, int M, int K) {
+    const size_t need = (size_t)((M + 15) & ~15) * (size_t)K;
+    if (need <= qb->pcap) return 0;
+    int8_t *p = (int8_t *)malloc(need);
+    if (!p) return -1;
+    free(qb->xp);
+    qb->xp = p;
+    qb->pcap = need;
+    return 0;
+}
+typedef struct { const tstt_kernels *k; const int8_t *X; int M, K; int8_t *xp; } pjob_t;
+static void pack_strips(void *a, int s0, int s1) {
+    const pjob_t *p = (const pjob_t *)a;
+    const int m0 = s0 * 16, m1 = s1 * 16 < p->M ? s1 * 16 : p->M;
+    p->k->pack_q8(p->X + (size_t)m0 * p->K, m1 - m0, p->K, p->xp + (size_t)m0 * p->K);
+}
+static int pack_x(tstt_ctx *c, const int8_t *Xq, int M, int K) {
+    if (qbuf_reserve_xp(&c->qb, M, K)) return -1;
+    const int nstrips = (M + 15) / 16;
+    const int grain = (size_t)M * K >= (1u << 15) ? 1 : nstrips;
+    pjob_t p = {c->k, Xq, M, K, c->qb.xp};
+    tstt_parallel_for(c->pool, nstrips, 1, grain, pack_strips, &p);
+    return 0;
+}
+static int use_q8p(const tstt_kernels *k, const mat_t *W, int M) {
+    /* One dispatch policy for the single SME entry point: small rows stay on sdot; K > 4096 stays there too
+     * (the SME panel is sized for validated model shapes). For 17..32 rows, below ~8M MACs the packed-W overhead is not paid back (measured on attention-shaped GEMMs); past 32 rows it is amortized. */
+    if (!k->gemm_q8p || !k->pack_q8 || W->G != W->K || W->K > 4096 || M <= 16 || W->N < 8) return 0;
+    return M > 32 || (int64_t)M * W->K * W->N >= (int64_t)1 << 23;
+}
+
 /* Activations for W: quantized (int8 weights, into c->qb unless pre-quantized `xq` is given) or converted to f16. */
 static int gemm_input(tstt_ctx *c, gjob_t *j, const qbuf_t *xq) {
     const mat_t *W = j->W;
@@ -249,33 +312,41 @@ static int gemm_input(tstt_ctx *c, gjob_t *j, const qbuf_t *xq) {
             if (tstt_quantize(c, j->X, M, K, j->u8, &c->qb)) return -1;
             j->qb = &c->qb;
         }
+        if (!j->u8 && use_q8p(c->k, W, M)) {
+            if (pack_x(c, j->qb->xq, M, K)) return -1;
+            j->xp = c->qb.xp;
+        }
     }
     return 0;
 }
 
-/* Split of one GEMM job into tasks: 16-column blocks, about 4 tasks per thread, none under PAR_MIN_MACS; when that
- * leaves too few column tasks for the threads (small N, e.g. 176 or 256), the rows are split too, in blocks of 12
- * (a multiple of every kernel's row tile). Returns the number of tasks (1: run on the calling thread). */
+/* Split of one GEMM job into tasks: calign-column blocks, about 4 tasks per thread, none under PAR_MIN_MACS; when that
+ * leaves too few column tasks for the threads, the rows are split too (aligned so pre-packed Xp starts on a 16-row
+ * strip boundary). Returns the number of tasks (1: run on the calling thread). */
 static int gemm_tasks(const tstt_ctx *c, gjob_t *j) {
-    const int N = j->W->N, K = j->W->K, M = j->M, size = tstt_pool_size(c->pool), nblk = (N + 15) / 16;
+    const int N = j->W->N, K = j->W->K, M = j->M, size = tstt_pool_size(c->pool);
+    const int calign = j->xp ? 32 : 16;
+    const int nblk = (N + calign - 1) / calign;
     const int64_t macs = (int64_t)M * N * K;
     j->cols = N, j->rows = M, j->nct = 1;
 #ifdef TSTT_ACCELERATE
     if (j->W->f) return 1; /* f32 on AMX: one call is faster than column blocks on several threads (measured) */
 #endif
     if (size < 2 || macs < 2 * (int64_t)PAR_MIN_MACS || (M <= 2 && macs < PAR_MIN_GEMV)) return 1;
-    int per = (nblk + 4 * size - 1) / (4 * size); /* 16-column blocks per task: ~4 tasks per thread ... */
-    const int64_t mk16 = (int64_t)M * 16 * K;
-    const int minb = mk16 > 0 ? (int)(PAR_MIN_MACS / mk16) + 1 : 1; /* ... but none too small */
+    int per = (nblk + 4 * size - 1) / (4 * size); /* calign-column blocks per task: ~4 tasks per thread ... */
+    const int64_t mk = (int64_t)M * calign * K;
+    const int minb = mk > 0 ? (int)(PAR_MIN_MACS / mk) + 1 : 1; /* ... but none too small */
     if (per < minb) per = minb;
     if (per > nblk) per = nblk;
-    j->cols = 16 * per;
+    j->cols = calign * per;
     j->nct = (N + j->cols - 1) / j->cols;
-    if (j->nct < 2 * size && M >= 24) { /* 2-D: row blocks as well */
+    const int ralign = j->xp ? (M >= 64 ? 32 : 16) : 12;
+    if (j->xp ? (j->nct <= 2 * size && M >= 2 * ralign) : (j->nct < 2 * size && M >= 24)) { /* 2-D: row blocks as well */
         const int want = (4 * size + j->nct - 1) / j->nct;            /* row blocks for ~4 tasks per thread */
-        int rows = ((M + want - 1) / want + 11) / 12 * 12;
+        int rows = ((M + want - 1) / want + ralign - 1) / ralign * ralign;
         const int64_t per_row = (int64_t)j->cols * K;
-        if (per_row > 0 && (int64_t)rows * per_row < PAR_MIN_MACS) rows = ((int)(PAR_MIN_MACS / per_row) + 12) / 12 * 12;
+        if (per_row > 0 && (int64_t)rows * per_row < PAR_MIN_MACS)
+            rows = ((int)(PAR_MIN_MACS / per_row) + ralign) / ralign * ralign;
         if (rows < M) j->rows = rows;
     }
     return j->nct * ((M + j->rows - 1) / j->rows);
@@ -306,7 +377,7 @@ static void gemm_run(tstt_ctx *c, gjob_t *j, int n) {
 
 int tstt_gemm_ex(tstt_ctx *c, const mat_t *W, const float *bias, const float *X, const qbuf_t *xq, int M, float *Y, float *acc) {
     if (M <= 0) return 0;
-    gjob_t j = {c->k, W, bias, X, NULL, M, W->N, M, 1, Y, 0, acc};
+    gjob_t j = {c->k, W, bias, X, NULL, M, W->N, M, 1, Y, 0, acc, NULL};
     if (gemm_input(c, &j, xq)) return -1;
     gemm_run(c, &j, 1);
     return 0;
@@ -315,8 +386,8 @@ int tstt_gemm(tstt_ctx *c, const mat_t *W, const float *bias, const float *X, in
     return tstt_gemm_ex(c, W, bias, X, NULL, M, Y, NULL);
 }
 
-/* n GEMMs of the same X (attention Q, K, V): X is quantized once when all weights are int8 of the same kind, and all
- * column blocks run as one parallel job. Otherwise one tstt_gemm each. */
+/* n GEMMs of the same X (attention Q, K, V): X is quantized (and packed for SME) once when all weights are int8 of
+ * the same kind, and all column blocks run as one parallel job. Otherwise one tstt_gemm each. */
 int tstt_gemm_multi(tstt_ctx *c, int n, const mat_t *const *W, const float *const *bias, const float *X, int M, float *const *Y) {
     if (M <= 0) return 0;
     int same = n >= 1 && n <= MAXJ;
@@ -327,12 +398,19 @@ int tstt_gemm_multi(tstt_ctx *c, int n, const mat_t *const *W, const float *cons
             if (tstt_gemm(c, W[i], bias[i], X, M, Y[i])) return -1;
         return 0;
     }
+    const int u8 = tstt_gemm_u8(c, W[0]);
+    if (tstt_quantize(c, X, M, W[0]->K, u8, &c->qb)) return -1;
+    int need_pack = 0;
+    if (!u8)
+        for (int i = 0; i < n; i++)
+            if (use_q8p(c->k, W[i], M)) need_pack = 1;
+    if (need_pack && pack_x(c, c->qb.xq, M, W[0]->K)) return -1;
     gjob_t j[MAXJ];
     for (int i = 0; i < n; i++) {
-        gjob_t t = {c->k, W[i], bias[i], X, &c->qb, M, W[i]->N, M, 1, Y[i], tstt_gemm_u8(c, W[i]), NULL};
+        const int8_t *xp = (!u8 && use_q8p(c->k, W[i], M)) ? c->qb.xp : NULL;
+        gjob_t t = {c->k, W[i], bias[i], X, &c->qb, M, W[i]->N, M, 1, Y[i], u8, NULL, xp};
         j[i] = t;
     }
-    if (tstt_quantize(c, X, M, W[0]->K, tstt_gemm_u8(c, W[0]), &c->qb)) return -1;
     gemm_run(c, j, n);
     return 0;
 }

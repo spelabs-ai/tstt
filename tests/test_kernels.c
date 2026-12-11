@@ -119,6 +119,31 @@ static int q8u_same(const tstt_kernels *k, mat_t *w, const float *bias, const in
     return ok;
 }
 
+/* gemm_q8p (pre-packed X): pack X with pack_q8, compare gemm_q8p with gemm_q8's Y bit for bit, whole, in 16- and
+ * 32-aligned column pieces, and in 16-aligned row strips. */
+static int q8p_same(const tstt_kernels *k, const mat_t *w, const float *bias, const int8_t *X, const float *xs, int M, const float *Y) {
+    const int N = w->N, K = w->K;
+    int8_t *Xp = malloc((size_t)((M + 15) & ~15) * K);
+    float *Yp = malloc(sizeof(float) * M * N);
+    k->pack_q8(X, M, K, Xp);
+    k->gemm_q8p(w, bias, Xp, xs, M, Yp, 0, N);
+    int ok = memcmp(Y, Yp, sizeof(float) * M * N) == 0;
+    for (int step = 16; step <= 32; step += 16) {
+        for (int i = 0; i < M * N; i++) Yp[i] = NAN;
+        for (int n0 = 0; n0 < N; n0 += step)
+            k->gemm_q8p(w, bias, Xp, xs, M, Yp, n0, n0 + step < N ? n0 + step : N);
+        ok &= memcmp(Y, Yp, sizeof(float) * M * N) == 0;
+    }
+    for (int i = 0; i < M * N; i++) Yp[i] = NAN;
+    for (int m0 = 0; m0 < M; m0 += 16) {
+        const int rm = M - m0 < 16 ? M - m0 : 16;
+        k->gemm_q8p(w, bias, Xp + (size_t)m0 * K, xs + m0, rm, Yp + (size_t)m0 * N, 0, N);
+    }
+    ok &= memcmp(Y, Yp, sizeof(float) * M * N) == 0;
+    free(Xp); free(Yp);
+    return ok;
+}
+
 static void t_gemm_q8(const tstt_kernels *k) {
     static const int Ms[] = {1, 2, 3, 4, 5, 6, 7, 9, 33}, Ns[] = {1, 3, 4, 5, 17, 21, 37}, Ks[] = {16, 32, 48, 176, 1024};
     char what[160];
@@ -150,6 +175,7 @@ static void t_gemm_q8(const tstt_kernels *k) {
                     snprintf(what, sizeof what, "gemm_q8 M=%d N=%d K=%d G=%d integer part exact", M, N, K, G);
                     check(ok, k->name, what);
                     if (G == K && k->gemm_q8u) check(q8u_same(k, &w, NULL, X, xs, M, Y), k->name, "gemm_q8u == gemm_q8 (integer)");
+                    if (G == K && k->gemm_q8p) check(q8p_same(k, &w, NULL, X, xs, M, Y), k->name, "gemm_q8p == gemm_q8 (integer)");
                     /* 2) real scales + bias: tolerance */
                     for (int i = 0; i < N * NG; i++) ws[i] = (float)(0.001 + urand() * 0.01);
                     for (int i = 0; i < M; i++) xs[i] = (float)(0.01 + urand());
@@ -171,6 +197,7 @@ static void t_gemm_q8(const tstt_kernels *k) {
                     snprintf(what, sizeof what, "gemm_q8 M=%d N=%d K=%d G=%d scaled rel err %.2e", M, N, K, G, worst);
                     check(worst < 2e-6, k->name, what);
                     if (G == K && k->gemm_q8u) check(q8u_same(k, &w, bias, X, xs, M, Y), k->name, "gemm_q8u == gemm_q8 (scales, bias)");
+                    if (G == K && k->gemm_q8p) check(q8p_same(k, &w, bias, X, xs, M, Y), k->name, "gemm_q8p == gemm_q8 (scales, bias)");
                     free(X); free(W); free(ws); free(xs); free(Y); free(bias);
                 }
 }
@@ -431,6 +458,14 @@ static void t_invariance(const tstt_kernels *k) {
             snprintf(what, sizeof what, "gemm_q8u %dx%d: M=1..8 and M=64, whole and 16-column pieces == gemm_q8", N, K);
             check(oku, k->name, what);
         }
+        if (k->gemm_q8p) {
+            int okp = 1;
+            for (int M = 1; M <= 8; M++)
+                for (int r0 = 0; r0 + M <= MB; r0 += 13) okp &= q8p_same(k, &wq, bias, Xq + (size_t)r0 * K, xs + r0, M, Yq + (size_t)r0 * N);
+            okp &= q8p_same(k, &wq, bias, Xq, xs, MB, Yq);
+            snprintf(what, sizeof what, "gemm_q8p %dx%d: M=1..8 and M=64, whole, column splits and row strips == gemm_q8", N, K);
+            check(okp, k->name, what);
+        }
         free(X); free(W); free(bias); free(ws); free(xs); free(Yb); free(Yq); free(Y); free(Xq); free(Wq);
     }
 }
@@ -554,6 +589,58 @@ static void t_cross(const tstt_kernels *k) {
     free(X); free(W); free(Y0); free(Y1);
 }
 
+/* Multi-threaded dispatch invariance (parallel X packing, gemm_q8p, 32-column & 16/32-row splitting):
+ * tstt_gemm and tstt_gemm_multi at 12 threads must equal 1 thread bit for bit. */
+static void t_gemm_dispatch(const tstt_kernels *k) {
+    static const int shapes[][2] = {{4608, 768}, {768, 2304}, {1025, 176}, {37, 4096}, {37, 48}};
+    static const int Ms[] = {9, 16, 33, 65};
+    char what[160];
+    tstt_ctx c1, c12;
+    memset(&c1, 0, sizeof c1);
+    memset(&c12, 0, sizeof c12);
+    c1.k = c12.k = k;
+    c12.pool = tstt_pool_new(12);
+    for (unsigned s = 0; s < sizeof shapes / sizeof *shapes; s++) {
+        const int N = shapes[s][0], K = shapes[s][1];
+        int8_t *Wq = malloc((size_t)N * K), *W2 = malloc((size_t)N * K);
+        float *X = malloc(sizeof(float) * 65 * K), *bias = malloc(sizeof(float) * N), *ws = malloc(sizeof(float) * N);
+        float *Y1 = malloc(sizeof(float) * 65 * N), *Y12 = malloc(sizeof(float) * 65 * N);
+        float *Z1 = malloc(sizeof(float) * 65 * N), *Z12 = malloc(sizeof(float) * 65 * N);
+        for (int i = 0; i < N * K; i++) Wq[i] = irand(), W2[i] = irand();
+        for (int i = 0; i < 65 * K; i++) X[i] = frand(3);
+        for (int i = 0; i < N; i++) bias[i] = frand(1), ws[i] = (float)(0.001 + urand() * 0.01);
+        int32_t *ws1 = NULL, *ws2 = NULL;
+        if (k->gemm_q8u) {
+            ws1 = malloc(sizeof(int32_t) * N);
+            ws2 = malloc(sizeof(int32_t) * N);
+            tstt_row_sums(Wq, N, K, ws1);
+            tstt_row_sums(W2, N, K, ws2);
+        }
+        mat_t w1 = {N, K, K, NULL, Wq, ws, NULL, ws1}, w2 = {N, K, K, NULL, W2, ws, NULL, ws2};
+        const mat_t *ws_arr[2] = {&w1, &w2};
+        const float *bs_arr[2] = {bias, bias};
+        for (unsigned mi = 0; mi < sizeof Ms / sizeof *Ms; mi++) {
+            const int M = Ms[mi];
+            float *y1[2] = {Y1, Z1}, *y12[2] = {Y12, Z12};
+            check(tstt_gemm(&c1, &w1, bias, X, M, Y1) == 0 && tstt_gemm(&c12, &w1, bias, X, M, Y12) == 0,
+                  k->name, "tstt_gemm allocation");
+            snprintf(what, sizeof what, "tstt_gemm %dx%d M=%d: 12 threads == 1 thread", N, K, M);
+            check(memcmp(Y1, Y12, sizeof(float) * M * N) == 0, k->name, what);
+            check(tstt_gemm_multi(&c1, 2, ws_arr, bs_arr, X, M, y1) == 0 &&
+                      tstt_gemm_multi(&c12, 2, ws_arr, bs_arr, X, M, y12) == 0,
+                  k->name, "tstt_gemm_multi allocation");
+            snprintf(what, sizeof what, "tstt_gemm_multi %dx%d M=%d: 12 threads == 1 thread", N, K, M);
+            check(memcmp(Y1, Y12, sizeof(float) * M * N) == 0 && memcmp(Z1, Z12, sizeof(float) * M * N) == 0,
+                  k->name, what);
+        }
+        free(Wq); free(W2); free(X); free(bias); free(ws); free(Y1); free(Y12); free(Z1); free(Z12);
+        free(ws1); free(ws2);
+    }
+    tstt_pool_free(c12.pool);
+    tstt_qbuf_free(&c1.qb);
+    tstt_qbuf_free(&c12.qb);
+}
+
 int main(void) {
     const tstt_kernels *tabs[8];
     int n = 0;
@@ -564,6 +651,7 @@ int main(void) {
         const int f0 = fails;
         t_gemm_f32(k); t_quantize(k); t_gemm_q8(k); t_exp_paths(k); t_softmax(k); t_layernorm(k); t_dwconv(k); t_add(k); t_invariance(k); t_subconv(k); t_q4_row(k); t_lstm(k);
         t_gemm_f16(k);
+        t_gemm_dispatch(k);
         t_cross(k);
         printf("%s [%s]: %s\n", fails == f0 ? "PASS" : "FAIL", k->name, fails == f0 ? "all kernel checks" : "see above");
     }

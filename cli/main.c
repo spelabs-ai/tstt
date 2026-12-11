@@ -8,7 +8,7 @@
  *   --q4-grouped   keep int4 weights on the grouped kernel      --attn-f32   fp32 attention products
  *   --baseline     no optional CPU features (no dotprod/AVX2)   --dequant    int8/int4 -> fp32 at load
  *   --no-vnni      x86: AVX2 table even if the CPU has AVX-VNNI  --ctc        CTC head even if the file has a TDT head
- *   --no-fp16      arm64: no f16 GEMM (f16 weights -> f32 at load)
+ *   --no-fp16      no f16 GEMM (arm64 FP16, x86 F16C): f16 weights -> f32 at load
  *   --no-pos-cache recompute the attention position rows per utterance (A/B; same results)
  *   --fast-lstm    TDT: vectorized LSTM sigmoid / tanh (not libm; LSTM state differs in the last bits)
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)

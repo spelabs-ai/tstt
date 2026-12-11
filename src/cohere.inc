@@ -255,7 +255,7 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
                  (flags & TSTT_FLAG_Q4_GROUPED) ? ", grouped" : " -> int8 at load", m->n_i8 ? " + int8" : "");
     else if (m->n_f16)
         snprintf(wdesc, sizeof wdesc, "f16 (%d matrices%s)%s", m->n_f16,
-                 m->k->gemm_f16 && !(flags & TSTT_FLAG_DEQUANT) ? ", f16 GEMM" : " -> f32 at load", m->n_i8 ? " + int8" : "");
+                 m->k->gemm_f16 && !(flags & (TSTT_FLAG_DEQUANT | TSTT_FLAG_NO_FP16)) ? ", f16 GEMM" : " -> f32 at load", m->n_i8 ? " + int8" : "");
     else snprintf(wdesc, sizeof wdesc, "%s", m->n_i8 ? "int8 per-channel" : "f32");
     if (m->n_file_wsum) snprintf(wdesc + strlen(wdesc), sizeof wdesc - strlen(wdesc), " (row sums: %d)", m->n_file_wsum);
     snprintf(m->info, sizeof m->info, "cohere_asr_v2 enc=%dx%d(H=%d,ff=%d) dec=%dx%d(H=%d/%d,ff=%d) V=%d weights=%s kernels=%s%s",

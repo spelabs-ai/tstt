@@ -23,8 +23,8 @@ typedef struct tstt_state tstt_state;
 #define TSTT_FLAG_NO_VNNI 16         /* x86: use the AVX2 table even if the CPU has AVX-VNNI (A/B measurement) */
 #define TSTT_FLAG_CTC 32             /* decode with the CTC head even if the file also has a TDT head (TDT is the
                                         default for such files: more accurate, slightly slower) */
-#define TSTT_FLAG_NO_FP16 64         /* arm64: no f16 GEMM even if the CPU has FP16 arithmetic (f16 weights are then
-                                        widened to f32 at load; A/B measurement) */
+#define TSTT_FLAG_NO_FP16 64         /* no f16 GEMM even if the CPU can run one (arm64 FP16 arithmetic, x86 F16C):
+                                        f16 weights are then widened to f32 at load; A/B measurement */
 #define TSTT_FLAG_NO_POS_CACHE 128  /* int8 attention: recompute the position rows every utterance instead of
                                         caching them per model (A/B measurement; results are the same) */
 #define TSTT_FLAG_FAST_LSTM 256      /* TDT: LSTM sigmoid / tanh on the vectorized exp of the kernel table instead of

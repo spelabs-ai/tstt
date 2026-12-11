@@ -4,7 +4,7 @@
  *   path), tstt_kernels_dotprod (ARMv8.2 sdot) and tstt_kernels_fp16 (sdot + FP16 vector arithmetic: the f16 GEMM).
  *   The rest of the library is built for plain ARMv8.0, so one binary runs on a Cortex-A53/A72 (Raspberry Pi 3/4)
  *   and uses sdot / f16 FMA where the CPU has them. Without FP16 arithmetic, f16 weights are widened to f32 at load.
- * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_vnni (AVX2+FMA+AVX-VNNI), tstt_kernels_avx2 (AVX2+FMA) and
+ * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_vnni (AVX2+FMA+F16C+AVX-VNNI), tstt_kernels_avx2 (AVX2+FMA+F16C) and
  *   tstt_kernels_base (baseline x86-64, scalar code that the compiler may auto-vectorize with SSE2).
  * Otherwise: the single table tstt_kernels_default, built with whatever flags the compiler was given.
  *
@@ -12,6 +12,9 @@
  * kernel table. Off by default so the default build has no dependency at all. */
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "internal.h"
 #include "tstt.h"
 
@@ -64,7 +67,7 @@ extern const tstt_kernels tstt_kernels_base, tstt_kernels_avx2, tstt_kernels_vnn
 static int cpu_has_avx2(void) {
     unsigned a = 0, b = 0, c = 0, d = 0;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
-    if (!((c >> 27) & 1) || !((c >> 28) & 1) || !((c >> 12) & 1)) return 0; /* OSXSAVE, AVX, FMA */
+    if (!((c >> 27) & 1) || !((c >> 28) & 1) || !((c >> 12) & 1) || !((c >> 29) & 1)) return 0; /* OSXSAVE, AVX, FMA, F16C */
     unsigned lo, hi;
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     (void)hi;
@@ -157,12 +160,29 @@ void tstt_qbuf_free(qbuf_t *qb) {
 }
 
 void tstt_row_sums(const int8_t *q, int N, int K, int32_t *out) {
+#if defined(__SSE2__)
+    /* SSE2 psadbw: sum the 16 unsigned bytes of a block, then subtract the 128-per-byte offset. */
+    for (int n = 0; n < N; n++) {
+        const int8_t *r = q + (size_t)n * K;
+        __m128i acc = _mm_setzero_si128();
+        const __m128i flip = _mm_set1_epi8((char)0x80); /* int8 -> uint8 = int8 + 128 */
+        int k = 0;
+        for (; k + 16 <= K; k += 16)
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_xor_si128(_mm_loadu_si128((const __m128i *)(r + k)), flip),
+                                                 _mm_setzero_si128()));
+        uint64_t s = (uint64_t)_mm_cvtsi128_si64(acc) + (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(acc, acc));
+        int32_t t = (int32_t)s - 128 * k;
+        for (; k < K; k++) t += r[k];
+        out[n] = t;
+    }
+#else
     for (int n = 0; n < N; n++) {
         const int8_t *r = q + (size_t)n * K;
         int32_t s = 0;
         for (int k = 0; k < K; k++) s += r[k];
         out[n] = s;
     }
+#endif
 }
 
 typedef struct {

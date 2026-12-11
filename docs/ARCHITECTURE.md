@@ -59,7 +59,7 @@ of its architecture.
 | Architecture | Kernel tables | Selected by |
 |---|---|---|
 | arm64 | `neon` (ARMv8.0), `neon+dotprod` (ARMv8.2 `sdot`), `neon+dotprod+fp16` (adds the f16 GEMM) | `sysctlbyname("hw.optional.arm.FEAT_DotProd")` / `FEAT_FP16` on macOS, `getauxval(AT_HWCAP)` on Linux |
-| x86-64 | `x86-64-base` (compiler SSE2), `avx2` (AVX2+FMA), `avx2+vnni` (+AVX-VNNI `vpdpbusd`) | `__builtin_cpu_supports("avx2")` / `("fma")`; AVX-VNNI from CPUID leaf 7 subleaf 1, EAX bit 4 |
+| x86-64 | `x86-64-base` (compiler SSE2), `avx2` (AVX2+FMA+F16C), `avx2+vnni` (+AVX-VNNI `vpdpbusd`) | CPUID leaf 1 (AVX, FMA, F16C, OSXSAVE) + XGETBV; AVX2 from leaf 7, AVX-VNNI from leaf 7 subleaf 1 |
 | anything else | one table built with `$(SIMDFLAGS)` | – |
 
 The `[tstt]` line on stderr names the table in use (`kernels=…`). `--baseline` ignores optional features.
@@ -82,6 +82,10 @@ every CPU.
   ~0.6 ms on the 110M model); stored sums are range-checked as untrusted input.
 - **WASM relaxed SIMD:** `i32x4.relaxed_dot_i8x16_i7x16_add` with the sign trick, so the result does not depend on
   how the host lowers the instruction.
+
+f16 model files keep their f16 weights where the selected table has an f16 GEMM (arm64 FP16 arithmetic, x86 F16C) and
+are widened to f32 at load elsewhere or with `--no-fp16`. x86 has no f16 arithmetic: the F16C kernel converts weights
+and activations to f32 eight values at a time and accumulates with FMA, moving half the weight bytes of the f32 path.
 
 The float code around the GEMMs (front end, LayerNorm, softmax) uses FMA where the table has it, so int8 transcripts
 can differ by a word between CPU families, at the same accuracy.
@@ -135,7 +139,7 @@ for A/B measurements.
 | `TSTT_FLAG_CTC` | `--ctc` | files with a TDT head: decode with the CTC head instead |
 | `TSTT_FLAG_BASELINE_KERNELS` | `--baseline` | ignore optional CPU features (no `sdot`, no AVX2) |
 | `TSTT_FLAG_NO_VNNI` | `--no-vnni` | x86: use the AVX2 table even when the CPU has AVX-VNNI |
-| `TSTT_FLAG_NO_FP16` | `--no-fp16` | arm64: no f16 GEMM; f16 weights are widened to f32 at load |
+| `TSTT_FLAG_NO_FP16` | `--no-fp16` | no f16 GEMM (arm64 FP16 arithmetic, x86 F16C); f16 weights are widened to f32 at load |
 | `TSTT_FLAG_F32_ATTENTION` | `--attn-f32` | quantized models: keep the attention products in fp32 |
 | `TSTT_FLAG_Q4_GROUPED` | `--q4-grouped` | keep int4 weights on the grouped-scale kernel instead of requantizing to per-channel int8 |
 | `TSTT_FLAG_DEQUANT` | `--dequant` | dequantize weights to fp32 at load (for the Accelerate build) |

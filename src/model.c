@@ -323,14 +323,14 @@ static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
         return w;
 #endif
     }
-    if (t->dtype == DT_F16) { /* f16 GEMM where the kernel table has one (and not --dequant), else widened to f32 */
+    if (t->dtype == DT_F16) { /* f16 GEMM where the kernel table has one (and not --dequant/--no-fp16), else widened to f32 */
 #ifdef TSTT_NO_F32
-        if (!m->k->gemm_f16 || (m->flags & TSTT_FLAG_DEQUANT)) { fail(m, "%s: f16 fallback disabled (TSTT_NO_F32)", name); return w; }
+        if (!m->k->gemm_f16 || (m->flags & (TSTT_FLAG_DEQUANT | TSTT_FLAG_NO_FP16))) { fail(m, "%s: f16 fallback disabled (TSTT_NO_F32)", name); return w; }
 #endif
         if (K % 8) { fail(m, "%s: K=%d not a multiple of 8", name, K); return w; }
         const uint16_t *h = (const uint16_t *)(m->base + t->offset);
         m->n_f16++;
-        if (m->k->gemm_f16 && !(m->flags & TSTT_FLAG_DEQUANT)) { w.h = h; return w; }
+        if (m->k->gemm_f16 && !(m->flags & (TSTT_FLAG_DEQUANT | TSTT_FLAG_NO_FP16))) { w.h = h; return w; }
         float *f = (float *)own(m, sizeof(float) * (size_t)N * K);
         if (!f) return w;
         for (size_t i = 0; i < (size_t)N * K; i++) f[i] = f16_to_f32(h[i]);
@@ -596,7 +596,7 @@ static tstt_model *init(tstt_model *m, int flags) {
                  m->n_i8 ? " + int8" : "");
     else if (m->n_f16)
         snprintf(wdesc, sizeof wdesc, "f16 (%d matrices%s)%s", m->n_f16,
-                 m->k->gemm_f16 && !(flags & TSTT_FLAG_DEQUANT) ? ", f16 GEMM" : " -> f32 at load", m->n_i8 ? " + int8" : "");
+                 m->k->gemm_f16 && !(flags & (TSTT_FLAG_DEQUANT | TSTT_FLAG_NO_FP16)) ? ", f16 GEMM" : " -> f32 at load", m->n_i8 ? " + int8" : "");
     else snprintf(wdesc, sizeof wdesc, "%s", m->n_i8 ? "int8 per-channel" : "f32");
     if (m->n_file_wsum) snprintf(wdesc + strlen(wdesc), sizeof wdesc - strlen(wdesc), " (row sums from file: %d)", m->n_file_wsum);
     char head[64];

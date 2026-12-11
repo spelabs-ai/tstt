@@ -83,7 +83,7 @@ be deleted afterwards.
 | `--quant` | What is stored | Notes |
 |---|---|---|
 | `f32` | float32 | the reference; 4× the int8 size |
-| `f16` | every matrix-multiply weight as IEEE half | runs on an f16 GEMM on arm64 CPUs with FP16 arithmetic (Apple M-series); elsewhere it is widened to f32 at load, which costs memory: prefer int8 or f32 on x86 |
+| `f16` | every matrix-multiply weight as IEEE half | runs on an f16 GEMM on arm64 CPUs with FP16 arithmetic (Apple M-series) and x86-64 CPUs with F16C; elsewhere it is widened to f32 at load, which costs memory |
 | `q8` | int8, one f32 scale per output row | **recommended**; use with `--fold-ln` |
 | `q4` | 4-bit, one f16 scale per group of 32 (or 16) along K | smaller download; unpacked and requantized to per-channel int8 at load, so it runs at int8 speed with int8 memory. `--gptq data/calib.tsv` uses GPTQ calibration (needs calibration audio, never test data) |
 

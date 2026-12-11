@@ -22,7 +22,7 @@
 # the CPU features, so one binary runs everywhere on its architecture:
 #   arm64  : tstt_kernels_neon (ARMv8.0) + tstt_kernels_dotprod (ARMv8.2 sdot) + tstt_kernels_fp16 (sdot + FP16
 #            arithmetic: f16 GEMM); everything else built for ARMv8.0
-#   x86-64 : tstt_kernels_base (baseline x86-64) + tstt_kernels_avx2 (AVX2+FMA) + tstt_kernels_vnni (+AVX-VNNI)
+#   x86-64 : tstt_kernels_base (baseline x86-64) + tstt_kernels_avx2 (AVX2+FMA+F16C) + tstt_kernels_vnni (+AVX-VNNI)
 #   other  : one table built with $(SIMDFLAGS)
 # -O3 (not -O2): at -O2 GCC vectorizes only with its "very cheap" cost model (no alias versioning) and does not unroll,
 # which leaves the scalar loops of the baseline-ISA library (model.c, frontend.c) scalar; measured 0.0184 -> 0.0153 RTF on an x86-64 desktop. It does not change results: -std=c99 keeps GCC from
@@ -51,7 +51,7 @@ else ifeq ($(ARCH),x86_64)
   DISPATCH  := -DTSTT_DISPATCH_X86
   KVARIANTS := base avx2 vnni
   KFLAGS_base :=
-  KFLAGS_avx2 := -mavx2 -mfma
+  KFLAGS_avx2 := -mavx2 -mfma -mf16c
   KFLAGS_vnni := -mavx2 -mfma -mavxvnni
   KSRC_base   := src/kernels.c
   KSRC_avx2   := src/kernels.c
@@ -177,7 +177,7 @@ release:
 # first run checks the no-AVX2 fallback dispatch and the second the AVX2 table.
 test-x86: tests/test_kernels.c src/*.c $(HDRS)
 	mkdir -p build/x86
-	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -DTSTT_EMIT_X86_VNNI_TABLE -c src/kernels.c -o build/x86/kernels_avx2.o
+	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mf16c -DTSTT_EMIT_X86_VNNI_TABLE -c src/kernels.c -o build/x86/kernels_avx2.o
 	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mavxvnni -c src/kernels_x86_vnni.c -o build/x86/kernels_vnni.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_KNAME=tstt_kernels_base -c src/kernels.c -o build/x86/kernels_base.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_SCALAR -DTSTT_KNAME=tstt_kernels_scalar -c src/kernels.c -o build/x86/kernels_scalar.o

@@ -80,8 +80,8 @@ typedef struct tstt_kernels {
      * output rows [t0, t1) only */
     void (*dwconv)(const float *x, int T, int C, int K, const float *w, const float *b, float *out, int t0, int t1);
     void (*add)(float *x, const float *y, int n); /* x += y, n % 4 == 0 */
-    /* f16 weights x f16 activations (ARMv8.2 FP16 tables only, else NULL: f16 weights are then widened to f32 at load).
-     * K % 8 == 0. Same column-range / batch-size invariance as the other GEMMs. */
+    /* f16 weights x f16 activations (ARMv8.2 FP16 or x86 F16C tables, else NULL: f16 weights are then widened to f32
+     * at load). K % 8 == 0. Same column-range / batch-size invariance as the other GEMMs. */
     void (*gemm_f16)(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1);
     void (*to_f16)(const float *x, int n, uint16_t *out); /* round to nearest f16, clamped to +-65504; n % 8 == 0 */
     /* Subsampling front convolutions (model.c), any C. Each output is accumulated as b, then + w * x for the taps in

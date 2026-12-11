@@ -420,6 +420,81 @@ static void gemm_q8(const mat_t *W, const float *bias, const int8_t *X, const fl
     gemm_q8_pc(W, bias, X, xs, M, Y, n0, n1);
 }
 
+/* ------------------------------------------------------------------ f16 GEMM (x86 F16C) */
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(TSTT_SCALAR_PATH)
+/* f16 weights x f16 activations. x86 has no f16 arithmetic, so each 8-wide load is converted to f32 (one F16C
+ * uop) and accumulated with FMA: the conversion is per 8 k values, shared by a whole tile row, and the weights
+ * move half the bytes of the f32 path. Same tile layout as gemm_f32; each output sums k ascending in one
+ * accumulator, so results do not depend on M, n0 or n1. */
+TSTT_AI __m256 f16_to_f32x8(const uint16_t *p) { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)p)); }
+TSTT_AI __m128 hsum4_ps8(__m256 a, __m256 b, __m256 c, __m256 d) {
+    const __m256 t = _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_hadd_ps(c, d));
+    return _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
+}
+static float dot_f16(const uint16_t *a, const uint16_t *b, int K) {
+    __m256 c = _mm256_setzero_ps();
+    for (int k = 0; k < K; k += 8) c = _mm256_fmadd_ps(f16_to_f32x8(a + k), f16_to_f32x8(b + k), c);
+    /* hsum4_ps8's order: ((c0+c1)+(c2+c3)) + ((c4+c5)+(c6+c7)), so a single-column call equals a tile column. */
+    const __m128 p = _mm_hadd_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1));
+    const __m128 q = _mm_hadd_ps(p, p);
+    return _mm_cvtss_f32(_mm_add_ss(q, _mm_shuffle_ps(q, q, 1)));
+}
+TSTT_AI void tile_f16(const uint16_t *x, int K, const uint16_t *w, const float *bias, float *y, int ldy, const int MR,
+                      const int NR) {
+    __m256 c[24];
+    UNROLL
+    for (int i = 0; i < MR * NR; i++) c[i] = _mm256_setzero_ps();
+    for (int k = 0; k < K; k += 8) {
+        __m256 a[4];
+        UNROLL
+        for (int i = 0; i < MR; i++) a[i] = f16_to_f32x8(x + (size_t)i * K + k);
+        UNROLL
+        for (int j = 0; j < NR; j++) {
+            const __m256 b = f16_to_f32x8(w + (size_t)j * K + k);
+            UNROLL
+            for (int i = 0; i < MR; i++) c[i * NR + j] = _mm256_fmadd_ps(a[i], b, c[i * NR + j]);
+        }
+    }
+    UNROLL
+    for (int i = 0; i < MR; i++)
+        UNROLL
+        for (int j = 0; j < NR; j += 4) {
+            const __m128 s = hsum4_ps8(c[i * NR + j], c[i * NR + j + 1], c[i * NR + j + 2], c[i * NR + j + 3]);
+            _mm_storeu_ps(y + (size_t)i * ldy + j, _mm_add_ps(s, bias ? _mm_loadu_ps(bias + j) : _mm_setzero_ps()));
+        }
+}
+#define F16_ROWS(MR, NR) do {                                                                                          \
+    const uint16_t *x = Xh + (size_t)m * K;                                                                             \
+    float *y = Y + (size_t)m * N;                                                                                       \
+    int n = n0;                                                                                                        \
+    for (; n + (NR) <= n1; n += (NR)) tile_f16(x, K, W->h + (size_t)n * K, bias ? bias + n : NULL, y + n, N, MR, NR);  \
+    if ((NR) > 4)                                                                                                      \
+        for (; n + 4 <= n1; n += 4) tile_f16(x, K, W->h + (size_t)n * K, bias ? bias + n : NULL, y + n, N, MR, 4);     \
+    for (; n < n1; n++)                                                                                                 \
+        for (int i = 0; i < (MR); i++)                                                                                  \
+            y[(size_t)i * N + n] = dot_f16(x + (size_t)i * K, W->h + (size_t)n * K, K) + (bias ? bias[n] : 0.f);       \
+} while (0)
+static void gemm_f16_x86(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1) {
+    const int N = W->N, K = W->K;
+    int m = 0;
+    for (; m + 3 <= M; m += 3) F16_ROWS(3, 4);
+    if (M - m == 2) F16_ROWS(2, 4);
+    else if (M - m == 1) F16_ROWS(1, 8);
+}
+static void to_f16_x86(const float *x, int n, uint16_t *out) {
+    const __m256 hi = _mm256_set1_ps(65504.f), lo = _mm256_set1_ps(-65504.f);
+    for (int i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(x + i), hi), lo);
+        _mm_storeu_si128((__m128i *)(out + i), _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
+    }
+}
+#define GEMM_F16 gemm_f16_x86
+#define TO_F16 to_f16_x86
+#else
+#define GEMM_F16 NULL
+#define TO_F16 NULL
+#endif
+
 /* ------------------------------------------------------------------ elementwise */
 static void layernorm(const float *x, int M, int D, const float *g, const float *b, float *out) {
     for (int m = 0; m < M; m++) {
@@ -970,13 +1045,13 @@ const tstt_kernels tstt_kernels_fp16 = {"neon+dotprod+fp16", GEMM_F32, tstt_gemm
 extern void tstt_gemm_q8_vnni(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1);
 extern void tstt_gemm_q8u_vnni(const mat_t *W, const float *bias, const uint8_t *X, const float *xs, int M, float *Y, int n0, int n1);
 const tstt_kernels tstt_kernels_avx2 = {"avx2", GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
-                                        glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
+                                        glu, softmax_add, dwconv, add, GEMM_F16, TO_F16, conv0, dw3x3s2, NULL, q4_row,
                                         quantize_rows_u8, LSTM_CELL};
 const tstt_kernels tstt_kernels_vnni = {"avx2+vnni", GEMM_F32, tstt_gemm_q8_vnni, quantize_rows, layernorm, silu,
-                                        glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, tstt_gemm_q8u_vnni, q4_row,
+                                        glu, softmax_add, dwconv, add, GEMM_F16, TO_F16, conv0, dw3x3s2, tstt_gemm_q8u_vnni, q4_row,
                                         quantize_rows_u8, LSTM_CELL};
 #else
 const tstt_kernels TSTT_KNAME = {TSTT_SIMD_NAME, GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
-                                 glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
+                                 glu, softmax_add, dwconv, add, GEMM_F16, TO_F16, conv0, dw3x3s2, NULL, q4_row,
                                  quantize_rows_u8, LSTM_CELL};
 #endif

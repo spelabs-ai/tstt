@@ -101,7 +101,9 @@ can differ by a word between CPU families, at the same accuracy.
 - **Decoding.** Greedy CTC, greedy TDT following NeMo (token and duration argmax per joint step; 4-frame batched joint
   GEMM when threaded), or Cohere's 4-layer GQA self-attention + MHA cross-attention Transformer decoder (offline-fused
   cross-KV projections, batched 6-token prompt prefill, tied LM head, UTF-8 byte-fallback reconstruction, CJK space
-  handling).
+  handling). Cohere decoding adds a punctuation guard: after 96 tokens with no punctuation (or a stop after 24), it
+  rewinds to the step in that run where a mark scored best, emits it there and decodes on, which pulls the model out of
+  its unpunctuated lowercase style. It never fires on normal speech; `--no-style-guard` turns it off.
 - **Memory.** Weights are used in place from the memory map (int4 weights are unpacked to int8 on the heap at load).
   The work buffers are one arena per model/state, grown to the longest utterance seen; in Cohere v3, disjoint-lifetime
   regions (subsampling, encoder, and decoder buffers) overlay the same arena (`~12.5 MiB` at 10 s).
@@ -142,6 +144,7 @@ for A/B measurements.
 | `TSTT_FLAG_NO_POS_CACHE` | `--no-pos-cache` | recompute the attention position rows every utterance (saves ~7 MiB, ~5% slower) |
 | `TSTT_FLAG_FAST_LSTM` | `--fast-lstm` | TDT: vectorized LSTM sigmoid/tanh (faster decoding; not bit-exact, off by default) |
 | `TSTT_FLAG_NO_FILE_ROWSUMS` | `--no-file-rowsums` | x86 AVX-VNNI: ignore row sums stored in the file |
+| `TSTT_FLAG_NO_STYLE_GUARD` | `--no-style-guard` | Cohere v3: turn off the punctuation guard and keep the reference greedy output |
 | `tstt_set_threads(m, n)` | `-t N` | N threads; same results for any N |
 | `tstt_set_language(m, code)` | `--lang CODE` | Cohere v3: two-letter ISO code (`en`, `fr`, `ja`, ...) or `auto` (default) |
 | `tstt_set_mode(m, mode)` | `--clean` / `--verbatim` | Cohere v3: clean (default) or verbatim transcript mode |

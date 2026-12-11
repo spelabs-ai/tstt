@@ -7,6 +7,7 @@
 #  4. threads, 5. stored row sums (below)
 #  6. `tstt serve`: a live ASan server attacked with malformed HTTP / WebSocket traffic (tests/test_serve_live.py),
 #     and the C segmenter vs demo/segmenter.py (tests/test_segmenter_parity.py; skipped without numpy)
+#  7. the Cohere punctuation guard on two LibriSpeech clips (real model only)
 set -u
 cd "$(dirname "$0")/.."
 PY=${PYTHON:-python3}
@@ -120,5 +121,18 @@ else
 fi
 if $PY tests/test_segmenter_parity.py build/asan/test_serve > "$T/segparity.txt" 2>&1; then tail -1 "$T/segparity.txt"
 else grep -E "FAIL|Error" "$T/segparity.txt"; echo "FAIL: segmenter parity"; fail=1; fi
+# 7. Cohere punctuation guard (real model, if present): on a LibriSpeech clip where Nano drops all punctuation the
+#    guard must add marks without changing the words; on a normal clip it must not change anything.
+CM=models/cohere_nano.q8.tstt; GW=data/librispeech/test-clean/2300-131720-0025.wav
+if [ -f "$CM" ] && [ -f "$GW" ] && [ -f "$LS" ]; then
+    letters() { tr -cd '[:alpha:]' | tr '[:upper:]' '[:lower:]'; }
+    g_on=$(build/tstt -m "$CM" --lang en "$GW" 2>/dev/null); g_off=$(build/tstt -m "$CM" --lang en --no-style-guard "$GW" 2>/dev/null)
+    n_on=$(build/tstt -m "$CM" --lang en "$LS" 2>/dev/null); n_off=$(build/tstt -m "$CM" --lang en --no-style-guard "$LS" 2>/dev/null)
+    p_on=$(printf %s "$g_on" | tr -cd '.,?!;:' | wc -c); p_off=$(printf %s "$g_off" | tr -cd '.,?!;:' | wc -c)
+    if [ "$p_on" -le "$p_off" ]; then echo "FAIL: style guard added no punctuation ($p_off -> $p_on)"; fail=1
+    elif [ "$(printf %s "$g_on" | letters)" != "$(printf %s "$g_off" | letters)" ]; then echo "FAIL: style guard changed words"; fail=1
+    elif [ "$n_on" != "$n_off" ]; then echo "FAIL: style guard changed a normal transcript"; fail=1
+    else echo "style guard: punctuation $p_off -> $p_on on the drift clip, same words; normal clip unchanged"; fi
+else echo "skip style guard ($CM or LibriSpeech clips not present)"; fi
 [ $fail -eq 0 ] && echo "ALL ROBUSTNESS TESTS PASSED" || echo "ROBUSTNESS TESTS FAILED"
 exit $fail

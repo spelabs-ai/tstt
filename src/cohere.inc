@@ -6,6 +6,7 @@
 #define COHERE_MAX_ENC_L 64
 #define COHERE_MAX_DEC_L 32
 #define COHERE_MAX_LANGS 64
+#define COHERE_MAX_MARKS 64
 #define COHERE_MAX_DK    256
 #define COHERE_MAX_CLIP_S 35
 #define COHERE_SUB_STRIP 16
@@ -46,6 +47,7 @@ typedef struct cohere_model {
     int n_langs;
     cohere_lang_t langs[COHERE_MAX_LANGS];
     const uint16_t *tok_meta; /* [V]: 0=normal, 0xFFFF=special, 0x0100|b=byte fallback */
+    int n_marks, marks[COHERE_MAX_MARKS]; /* punctuation tokens used by the decoder style guard */
     const float *e_final_ln, *d_final_ln;
     mat_t d_emb; /* tied [V, d_dec] for both token embedding lookup and LM head */
     cohere_enc_layer_t *enc;
@@ -75,6 +77,32 @@ static int cohere_find_lang(const cohere_model_t *c, const char *lang) {
     for (int i = 0; i < c->n_langs; i++)
         if (strncmp(c->langs[i].code, lang, 4) == 0) return (int)c->langs[i].tok_id;
     return -1;
+}
+
+/* A "mark" piece is all punctuation (after an optional leading U+2581) and holds a clause or sentence mark,
+ * e.g. "," "▁." "?\"" "..." "。". Used by the style guard in the decoder. */
+static int cohere_is_mark_piece(const char *p) {
+    static const char *const wide[] = {"\xe3\x80\x82", "\xe3\x80\x81", "\xef\xbc\x8c", "\xef\xbc\x9f",
+                                       "\xef\xbc\x81", "\xd8\x8c", "\xd8\x9f"}; /* 。、，？！،؟ */
+    const int n_wide = (int)(sizeof wide / sizeof wide[0]);
+    if (strncmp(p, "\xe2\x96\x81", 3) == 0) p += 3;
+    int has = 0;
+    while (*p) {
+        const unsigned char ch = (unsigned char)*p;
+        if (ch < 0x80) {
+            if (!((ch >= 0x21 && ch <= 0x2f) || (ch >= 0x3a && ch <= 0x40) || (ch >= 0x5b && ch <= 0x60) || (ch >= 0x7b && ch <= 0x7e)))
+                return 0;
+            if (strchr(",.?!;:", ch)) has = 1;
+            p++;
+            continue;
+        }
+        int k = 0;
+        while (k < n_wide && strncmp(p, wide[k], strlen(wide[k])) != 0) k++;
+        if (k == n_wide) return 0;
+        p += strlen(wide[k]);
+        has = 1;
+    }
+    return has;
 }
 
 static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
@@ -243,6 +271,8 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
         m->vocab[i] = s;
         s = z + 1;
     }
+    for (int i = 0; i < c->V && c->n_marks < COHERE_MAX_MARKS; i++)
+        if (c->tok_meta[i] == 0 && cohere_is_mark_piece(m->vocab[i])) c->marks[c->n_marks++] = i;
 
     tstt_frontend_init();
     m->def = tstt_state_new(m);
@@ -1139,6 +1169,19 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
         CPE(8);
     }
 
+    /* Style guard (issue #14). On some audio, often audiobooks, the model drifts into a lowercase, unpunctuated,
+     * number-dropping style and stays there. The reference implementation does the same, and the drifted output is
+     * more confident, not less. When SG_RUN tokens pass with no punctuation, or the model wants to stop after a long
+     * unpunctuated run, go back to the step in the first SG_WIN tokens of that run where a mark scored closest to the
+     * winner, emit the mark there and decode on. One mark is enough to pull the decoder back to its normal style.
+     * Normal punctuated speech never triggers it. sg_redo caps the extra decode work at max_len tokens.
+     * TSTT_FLAG_NO_STYLE_GUARD (--no-style-guard) turns it off. */
+    enum { SG_RUN = 96, SG_WIN = 40, SG_EOS_RUN = 24 };
+    const float sg_min_margin = -6.0f;
+    const int sg_on = c->n_marks > 0 && !(m->flags & TSTT_FLAG_NO_STYLE_GUARD);
+    int sg_run0 = 0, sg_bj = -1, sg_bt = 0, sg_redo = 0;
+    float sg_bm = -INFINITY;
+
     /* 5b. Autoregressive M=1 decode loop (positions 6..total_steps-1) */
     for (int pos = COHERE_NPROMPT; pos < total_steps && cur_tok != c->eos_id && !st->err; pos++) {
         cohere_embed_row(&c->d_emb, cur_tok, dx);
@@ -1220,7 +1263,31 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
             if (logits[vi] > best_v) { best_v = logits[vi]; best = vi; }
         CPE(8);
 
-        if (best == c->eos_id) break;
+        const int at_eos = best == c->eos_id;
+        if (sg_on && sg_redo < lo.max_len) {
+            int is_mark = 0, mt = c->marks[0];
+            float mv = -INFINITY;
+            for (int k = 0; k < c->n_marks; k++) {
+                if (best == c->marks[k]) is_mark = 1;
+                if (logits[c->marks[k]] > mv) { mv = logits[c->marks[k]]; mt = c->marks[k]; }
+            }
+            const int run = n_gen - sg_run0;
+            if (is_mark) {
+                sg_run0 = n_gen + 1; sg_bj = -1; sg_bm = -INFINITY;
+            } else {
+                if (!at_eos && run > 0 && run < SG_WIN && mv - best_v > sg_bm) { sg_bm = mv - best_v; sg_bj = n_gen; sg_bt = mt; }
+                if (sg_bj >= 0 && sg_bm >= sg_min_margin && (at_eos ? run >= SG_EOS_RUN : run + 1 >= SG_RUN)) {
+                    sg_redo += n_gen - sg_bj;
+                    n_gen = sg_bj;
+                    gen_toks[n_gen++] = sg_bt;
+                    cur_tok = sg_bt;
+                    pos = COHERE_NPROMPT + sg_bj - 1; /* loop ++ feeds the mark at its own position; later KV rows get overwritten */
+                    sg_run0 = n_gen; sg_bj = -1; sg_bm = -INFINITY;
+                    continue;
+                }
+            }
+        }
+        if (at_eos) break;
         if (n_gen < lo.max_len) gen_toks[n_gen++] = best;
 
         /* Conservative runaway-hallucination guard (24 identical tokens or 8 consecutive period-4 repeats) */

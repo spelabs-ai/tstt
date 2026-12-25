@@ -26,8 +26,9 @@
   <img src="docs/assets/hero.gif" alt="A voxel cube, the tstt engine, turning on a black background, with the line: Speech to text that stays on your device." width="720">
 </p>
 
-tstt turns speech into text on your own computer. It runs NVIDIA's open speech recognition models and Cohere's
-multilingual Transcribe 2 models with an engine of about 300 KB, written in C99, that needs nothing but libc. The audio
+tstt turns speech into text on your own computer. It runs NVIDIA's open speech recognition models, Cohere's
+multilingual Transcribe 2 models and OpenAI's Whisper models with an engine of 300 to 400 KB, written in C99, that needs
+nothing but libc. The audio
 never goes anywhere: there is no server, no account and no network call. On a single desktop CPU core it transcribes an
 hour of audio in about 25 seconds on Parakeet 110M, and it uses a third of the memory of the other engines we measured
 on the same model.
@@ -39,11 +40,11 @@ on the same model.
 - 🔒 **Private and offline.** Everything runs locally. Turn the Wi-Fi off and it keeps working.
 - ⚡ **Fast on one core.** An hour of audio in **~25 s** on one core of an Intel Core Ultra 7 (NVIDIA Parakeet
   110M, 8-bit): 1.9× ONNX Runtime and over 4× the ggml engines on the same model. More threads go further.
-- 🪶 **Tiny.** The whole engine is **235–310 KB** (stripped binary, arm64 / x86-64), with no dependencies beyond
-  libc and libm. Models are memory-mapped and load in milliseconds. The Tiny model is a 14 MB file that runs in
+- 🪶 **Tiny.** The whole engine is **290–420 KB** (stripped release binary, macOS arm64 / Linux x86-64), with no dependencies beyond
+  libc and libm (on macOS, also Apple's built-in Accelerate framework). Models are memory-mapped and load in milliseconds. The Tiny model is a 14 MB file that runs in
   30–36 MiB of RAM.
 - 🧩 **Portable.** One binary per architecture picks the best kernels for the CPU at run time (NEON, dotprod,
-  FP16, AVX2, AVX-VNNI). The same engine compiles to **WebAssembly** with SIMD.
+  FP16, AVX2, AVX-VNNI, AVX-512). The same engine compiles to **WebAssembly** with SIMD.
 
 ## Benchmarks
 
@@ -92,6 +93,21 @@ of Whisper large-v3-turbo (7.45%), scored with the same script.
 On a 10 s clip, tstt uses a 12.5 MiB work arena (~13 MiB peak dirty RAM with mmap'd int8 weights). Full numbers,
 AVX2 (`--no-vnni`), and 14-language FLEURS accuracy are in
 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#cohere-transcribe-2-nano-456m-multilingual)**.
+
+### Whisper (OpenAI): tiny to large-v3-turbo
+
+The same Whisper checkpoints as whisper.cpp, both greedy, 8-bit weights, compute time without load:
+
+| Model | 5 min of audio, 8 threads: tstt / whisper.cpp | Peak memory: tstt / whisper.cpp | WER, 20 clips: tstt / whisper.cpp |
+|---|---:|---:|---:|
+| tiny | **1.26 s** / 3.81 s (3.0×) | **88** / 232 MiB | 6.34 / 6.34% |
+| base | **2.63 s** / 7.17 s (2.7×) | **145** / 292 MiB | 2.68 / 1.95% |
+| small | **11.5 s** / 25.1 s (2.2×) | **390** / 537 MiB | 0.73 / 0.73% |
+| large-v3-turbo | **19.4 s** / 62.2 s (3.2×) | **921** / 1,146 MiB | 0.24 / 0.24% |
+
+AMD EPYC Turin, 8 cores, AVX-512; whisper.cpp's faster of f16 and Q8_0 for time, its Q8_0 for memory. On one core tstt
+is 3.1 to 5.0× faster. On an Apple M2 with 4 threads tstt's CPU run beats whisper.cpp on the M2's GPU (Metal): base, 20
+clips, 2.84 s against 3.55 s. Details, every thread count and the caveats: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#whisper-openai)**.
 
 ## Quick start
 
@@ -277,6 +293,10 @@ Cohere Transcribe 2 Nano covers Arabic (`ar`), Chinese (`zh`), Dutch (`nl`), Eng
 and Vietnamese (`vi`), with automatic language detection (`--lang auto` or omit `--lang`) plus `--clean` (default) and
 `--verbatim` modes.
 
+**Whisper.** Any `openai/whisper-*` checkpoint from Hugging Face (tiny, base, small, medium, large-v3, large-v3-turbo and
+the `.en` models) converts with `tools/convert_whisper.py`: 99 languages with detection, and `--task translate` for
+speech in any language to English text. Long files go through `--chunk`. MIT licence (OpenAI).
+
 **The source repository does not include the weights**: you download them from NVIDIA or Cohere and convert them
 yourself. The one exception is the [local app](#local-app) installer: its GitHub release carries the two converted
 NVIDIA int8 files (`tiny.q8.tstt`, `accurate.q8.tstt`) with NVIDIA's attribution and the CC-BY-4.0 notice
@@ -292,7 +312,7 @@ flowchart LR
     C --> D["CTC, TDT, or<br/>Transformer decoder"]
     D --> E["📝 text"]
     M[("model.tstt<br/>memory-mapped")] -.-> C
-    K["CPU check at load:<br/>NEON · dotprod · FP16<br/>AVX2 · AVX-VNNI"] -.-> C
+    K["CPU check at load:<br/>NEON · dotprod · FP16<br/>AVX2 · AVX-VNNI · AVX-512"] -.-> C
 ```
 
 - **No framework.** A log-mel front end (80-bin NeMo and 128-bin Cohere), the Conformer / FastConformer encoders, and
@@ -322,7 +342,8 @@ The details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **16 kHz WAV input only;** there is no resampler in the engine (use `ffmpeg` or `afconvert`).
 - **Languages and audio quality:** Tiny and Accurate are English only; Cohere Transcribe 2 Nano supports 14 languages.
   Accuracy is lower on noisy, accented or telephone audio than on clean read speech.
-- **Greedy decoding** only: no beam search, no language model, no timestamps yet.
+- **Greedy decoding** only: no beam search, no language model, no timestamps yet. For Whisper this also means no
+  temperature fallback; a repetition guard stops the decoding loops greedy Whisper can fall into.
 - **Cohere punctuation guard.** On some audio, often audiobooks, Cohere Transcribe 2 Nano drifts into lowercase text
   with no punctuation that also drops numbers. tstt adds punctuation back when the model goes too long without any, so
   on that audio its output differs from the reference implementation. Normal speech is unaffected. Pass

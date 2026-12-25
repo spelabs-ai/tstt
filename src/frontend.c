@@ -201,3 +201,94 @@ void tstt_mel_normalize_n(float *mel, int T, int n_mel) {
     }
 }
 #endif
+
+#ifdef TSTT_WHISPER
+/* Whisper front-end (whisper/audio.py log_mel_spectrogram on audio followed by 30 s of zeros): no pre-emphasis,
+ * periodic 400-point Hann, 400-point DFT, center=True (reflect padding on the left; the right edge only sees the zeros),
+ * power -> Slaney mel -> log10(max(x, 1e-10)) -> max(x, max(x) - 8) over the window -> (x + 4) / 4. */
+#define WFFT 400
+#define WNC 200 /* complex FFT size of the real 400-point transform */
+static float wt_c[WNC], wt_s[WNC], wr_c[WNC + 1], wr_s[WNC + 1]; /* exp(-2 pi i k / 200), exp(-2 pi i k / 400) */
+void tstt_frontend_init_whisper(void) {
+    static int done = 0;
+    if (done) return;
+    for (int i = 0; i < WNC; i++) wt_c[i] = (float)cos(2.0 * M_PI * i / WNC), wt_s[i] = (float)-sin(2.0 * M_PI * i / WNC);
+    for (int k = 0; k <= WNC; k++) wr_c[k] = (float)cos(2.0 * M_PI * k / WFFT), wr_s[k] = (float)-sin(2.0 * M_PI * k / WFFT);
+    done = 1;
+}
+/* Out-of-place Stockham FFT of size 200 = 4 * 5 * 5 * 2, natural order in and out; the result ends up back in re / im
+ * (four passes). Each pass is a direct radix-p DFT whose innermost loop runs over the stride (vectorizable). */
+static void fft200(float *re, float *im, float *tr, float *ti) {
+    static const int radix[4] = {4, 5, 5, 2};
+    int n = WNC, s = 1;
+    for (int pass = 0; pass < 4; pass++) {
+        const int p = radix[pass], m = n / p;
+        for (int q = 0; q < m; q++)
+            for (int k = 0; k < p; k++) {
+                float *yr = tr + s * (p * q + k), *yi = ti + s * (p * q + k);
+                const float *x0 = re + s * q, *i0 = im + s * q;
+                const float ar = wt_c[q * k * s], ai = wt_s[q * k * s]; /* q k < n: index < 200 */
+                for (int j = 0; j < s; j++) yr[j] = x0[j] * ar - i0[j] * ai, yi[j] = x0[j] * ai + i0[j] * ar;
+                for (int r = 1; r < p; r++) {
+                    const int w = (q * k * s + r * k % p * (WNC / p)) % WNC;
+                    const float wr = wt_c[w], wi = wt_s[w], *xr = re + s * (q + m * r), *xi = im + s * (q + m * r);
+                    for (int j = 0; j < s; j++) yr[j] += xr[j] * wr - xi[j] * wi, yi[j] += xr[j] * wi + xi[j] * wr;
+                }
+            }
+        float *t = re; re = tr; tr = t;
+        t = im; im = ti; ti = t;
+        n = m;
+        s *= p;
+    }
+}
+
+int tstt_mel_frames_whisper(int L, int T) {
+    const int n = (L + WFFT / 2 + HOP - 1) / HOP; /* frame t covers samples [160 t - 200, 160 t + 200) */
+    return n < T ? n : T;
+}
+
+void tstt_mel_range_whisper(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1,
+                            float *mel, float *scr) {
+    enum { WB = WFFT / 2 + 1 };
+    float *fr = scr, *pw = fr + WFFT, *re = pw + WB, *im = re + WNC, *tr = im + WNC, *ti = tr + WNC;
+    uint16_t lo[256], hi[256];
+    if (n_mel > 256) return;
+    for (int m = 0; m < n_mel; m++) {
+        lo[m] = WB, hi[m] = 0;
+        for (int k = 0; k < WB; k++)
+            if (fb[m * WB + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
+    }
+    for (int t = t0; t < t1; t++) {
+        const int j0 = t * HOP - WFFT / 2;
+        for (int n = 0; n < WFFT; n++) {
+            const int j = j0 + n < 0 ? -(j0 + n) : j0 + n;
+            fr[n] = j < L ? audio[j] * window[n] : 0.f;
+        }
+        for (int n = 0; n < WNC; n++) re[n] = fr[2 * n], im[n] = fr[2 * n + 1];
+        fft200(re, im, tr, ti);
+        for (int k = 0; k <= WNC; k++) { /* split into the transforms of the even and odd samples, as power512 */
+            const int a = k % WNC, b = (WNC - k) % WNC;
+            const float er = 0.5f * (re[a] + re[b]), ei = 0.5f * (im[a] - im[b]);
+            const float or_ = 0.5f * (im[a] + im[b]), oi = -0.5f * (re[a] - re[b]);
+            const float xr = er + wr_c[k] * or_ - wr_s[k] * oi, xi = ei + wr_c[k] * oi + wr_s[k] * or_;
+            pw[k] = xr * xr + xi * xi;
+        }
+        for (int m = 0; m < n_mel; m++) {
+            const float *w = fb + m * WB;
+            float acc = 0.f;
+            for (int k = lo[m]; k < hi[m]; k++) acc += w[k] * pw[k];
+            mel[(size_t)t * n_mel + m] = log10f(acc > 1e-10f ? acc : 1e-10f);
+        }
+    }
+}
+
+void tstt_mel_finish_whisper(float *mel, int Ta, int T, int n_mel) {
+    const size_t na = (size_t)Ta * n_mel, n = (size_t)T * n_mel;
+    float mx = -10.f; /* log10(1e-10): silence and padding */
+    for (size_t i = 0; i < na; i++) mx = mel[i] > mx ? mel[i] : mx;
+    const float floor_ = mx - 8.f;
+    for (size_t i = 0; i < na; i++) mel[i] = ((mel[i] > floor_ ? mel[i] : floor_) + 4.f) / 4.f;
+    const float pad = ((-10.f > floor_ ? -10.f : floor_) + 4.f) / 4.f;
+    for (size_t i = na; i < n; i++) mel[i] = pad;
+}
+#endif

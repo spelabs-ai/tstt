@@ -63,8 +63,9 @@ static void run_case(const char *name, int expect_reject, void (*fn)(uint8_t *, 
     size_t n = img_size;
     fn(c, &n, arg);
     int ok = 1;
-    for (int flags = 0; flags <= TSTT_FLAG_Q4_GROUPED; flags++) { /* both int4 load paths */
-        const int l = try_image(c, n, flags);
+    static const int fl[] = {0, TSTT_FLAG_Q4_GROUPED}; /* both int4 load paths */
+    for (int i = 0; i < 2; i++) {
+        const int l = try_image(c, n, fl[i]);
         if (expect_reject && l) ok = 0;
     }
     printf("%s case %-28s %s\n", ok ? "ok  " : "FAIL", name, expect_reject ? "(must reject)" : "(may load)");
@@ -167,6 +168,33 @@ int main(int argc, char **argv) {
         char small[3];
         if (tstt_transcribe(m, audio, 16000, small, sizeof small) < 0 || strlen(small) > 2) { printf("FAIL: small output buffer\n"); failures++; }
         if (tstt_transcribe(m, audio, 16000, NULL, 0) < 0) { printf("FAIL: NULL output with cap 0\n"); failures++; }
+        if (entry(img, "whisper.cfg") >= 0) { /* languages, tasks, long audio (chunked), caller-provided arena */
+            const int bad = tstt_set_language(m, "ja") || tstt_set_language(m, "xx") != -1 || tstt_set_language(m, "english") != -1 ||
+                            tstt_set_task(m, "translate") || tstt_set_task(m, "sing") != -1 || tstt_set_task(m, NULL) || tstt_set_language(m, "auto");
+            if (bad) { printf("FAIL: whisper language / task API\n"); failures++; }
+            const int nl = 5 * 16000;
+            float *l = malloc(sizeof(float) * (size_t)nl);
+            for (int i = 0; i < nl; i++) l[i] = audio[i % 16000];
+            char t1[sizeof text];
+            for (int t = 1; t <= 3; t++) {
+                tstt_set_threads(m, t);
+                if (tstt_transcribe(m, l, nl, t == 1 ? t1 : text, sizeof text) < 0) { printf("FAIL: 5 s of audio, %d threads\n", t); failures++; }
+                if (t > 1 && strcmp(t1, text)) { printf("FAIL: 5 s of audio: %d threads give another transcript\n", t); failures++; }
+            }
+            free(l);
+            const size_t need = tstt_state_arena_bytes(m, 16000, 1);
+            void *ar = NULL;
+            tstt_state *st = tstt_state_new(m);
+            char t2[sizeof text];
+            tstt_transcribe(m, audio, 16000, text, sizeof text);
+            if (!need || posix_memalign(&ar, 64, need) || tstt_state_set_arena(st, ar, need) ||
+                tstt_transcribe_state(m, st, audio, 16000, t2, sizeof t2) < 0 || strcmp(text, t2)) { printf("FAIL: external arena\n"); failures++; }
+            if (tstt_state_set_arena(st, ar, need - 64) || tstt_transcribe_state(m, st, audio, 16000, t2, sizeof t2) != -1) {
+                printf("FAIL: small external arena not refused\n"); failures++;
+            }
+            tstt_state_free(st);
+            free(ar);
+        }
         tstt_free(m);
         free(p);
         /* misaligned in-memory image must be refused, not used */
@@ -180,11 +208,65 @@ int main(int argc, char **argv) {
 
     /* ---------------------------------------------------------------- 2. named malformed files */
     const int is_cohere = entry(img, "cohere.cfg") >= 0;
-    const char *wname = is_cohere ? "e0.ffn1.gate.w" : "l0.ffn1.l1.w";
+    const int is_whisper = entry(img, "whisper.cfg") >= 0;
+    const char *wname = is_cohere ? "e0.ffn1.gate.w" : is_whisper ? "e0.m.up.w" : "l0.ffn1.l1.w";
     const uint32_t dtype_ffn = (uint32_t)(entry(img, wname) >= 0 ? rd32(img + entry(img, wname) + 64) : 0);
     const int quant = dtype_ffn == 1 || dtype_ffn == 2;
     size_t half = img_size / 2, h100 = 100;
-    if (is_cohere) {
+    if (is_whisper) {
+        static const struct { const char *name; int reject; mut_t mu; } wm[] = {
+            {"ntensors_huge", 1, {NULL, 8, 0x7fffffff, 4, 0}},
+            {"bad_magic", 1, {NULL, 0, 0x54535455, 4, 0}},
+            {"version_99", 1, {NULL, 4, 99, 4, 0}},
+            {"version_3", 1, {NULL, 4, 3, 4, 0}},
+            {"ntensors_0", 1, {NULL, 8, 0, 4, 0}},
+            {"hdr_mismatch", 1, {NULL, 12, 99, 4, 0}},
+            {"offset_oob", 1, {"e0.m.up.w", 96, 1ull << 40, 8, 0}},
+            {"shape_big", 1, {"e0.m.up.w", 72, 100, 4, 1}},
+            {"offset_misaligned", 1, {"e0.m.up.w", 96, 4, 8, 2}},
+            {"nbytes_mismatch", 1, {"e0.m.up.w", 104, (uint64_t)-4, 8, 2}},
+            {"emb_rows", 1, {"d.emb.w", 72, 1, 4, 2}},
+            {"pos_rows", 1, {"e.pos", 72, 1, 4, 2}},
+            {"cfg_short", 1, {"whisper.cfg", 104, 100, 8, 0}},
+            {"tok_bytes_shape", 1, {"tok.bytes", 72, 1, 4, 2}},
+        };
+        for (size_t i = 0; i < sizeof wm / sizeof wm[0]; i++) { mut_t a = wm[i].mu; run_case(wm[i].name, wm[i].reject, m_field, &a); }
+        mut_t so = {"e0.m.up.w", 112, 1ull << 40, 8, 0}, gz = {"e0.m.up.w", 88, 0, 4, 0};
+        run_case("scale_oob", quant, m_field, &so);
+        run_case("group_zero", quant, m_field, &gz);
+        run_case("truncated_half", 1, m_trunc, &half);
+        run_case("truncated_hdr", 1, m_trunc, &h100);
+        run_case("name_no_nul", 1, m_name, NULL);
+        static const char *const need[] = {"whisper.cfg", "tok.bytes", "d.emb.w", "e.pos", "d1.x.k.w", "e.ln.g", "sub.c1.b"};
+        for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
+            char nm[64];
+            snprintf(nm, sizeof nm, "missing %s", need[i]);
+            run_case(nm, 1, m_rename, (void *)need[i]);
+        }
+        /* whisper.cfg: one byte per field (index 4 * field + byte); 29 u32, then languages (8 bytes each), suppressed ids */
+        static const struct { const char *name; int reject; byte_t b; } wb[] = {
+            {"cfg_version", 1, {"whisper.cfg", 0, 99}}, {"cfg_arch", 1, {"whisper.cfg", 4, 9}},
+            {"cfg_layers_0", 1, {"whisper.cfg", 4 * 11, 0}}, {"cfg_layers_huge", 1, {"whisper.cfg", 4 * 11 + 3, 0x7f}},
+            {"cfg_heads_0", 1, {"whisper.cfg", 4 * 12, 0}}, {"cfg_heads_3", 1, {"whisper.cfg", 4 * 12, 3}},
+            {"cfg_n_fft", 1, {"whisper.cfg", 4 * 7, 0}}, {"cfg_T_enc_huge", 1, {"whisper.cfg", 4 * 10 + 2, 1}},
+            {"cfg_V_huge", 1, {"whisper.cfg", 4 * 15 + 3, 0x7f}}, {"cfg_multilingual_2", 1, {"whisper.cfg", 4 * 16, 2}},
+            {"cfg_sot_oob", 1, {"whisper.cfg", 4 * 17 + 2, 1}}, {"cfg_eot_oob", 1, {"whisper.cfg", 4 * 18 + 3, 0xff}},
+            {"cfg_ts_begin_oob", 1, {"whisper.cfg", 4 * 23, 200}}, {"cfg_ts_begin_0", 0, {"whisper.cfg", 4 * 23, 0}},
+            {"cfg_max_new_0", 1, {"whisper.cfg", 4 * 24, 0}}, {"cfg_max_new_big", 1, {"whisper.cfg", 4 * 24, 37}},
+            {"cfg_max_new_36", 0, {"whisper.cfg", 4 * 24, 36}}, {"cfg_n_langs", 1, {"whisper.cfg", 4 * 25, 3}},
+            {"cfg_n_suppress", 1, {"whisper.cfg", 4 * 26 + 3, 0x40}}, {"cfg_lang_id_oob", 1, {"whisper.cfg", 4 * 29 + 5, 1}},
+            {"cfg_suppress_oob", 1, {"whisper.cfg", 4 * 29 + 16 + 1, 1}}, {"cfg_eot_is_text", 0, {"whisper.cfg", 4 * 18, 1}},
+            {"tok_len_overrun", 1, {"tok.bytes", 0, 255}}, /* shifts every later length byte: must stay in bounds */
+        };
+        for (size_t i = 0; i < sizeof wb / sizeof wb[0]; i++) { byte_t a = wb[i].b; run_case(wb[i].name, wb[i].reject, m_byte, &a); }
+        const float fnan = NAN, finf = INFINITY;
+        mut_t pn = {"fe.window", 0, 0, 4, 0}, ps = {"d.emb.w", 1, 0, 4, 0}, pi = {"e.pos", 0, 0, 4, 0}, pd = {"d.pos", 0, 0, 4, 0};
+        memcpy(&pn.value, &fnan, 4); memcpy(&ps.value, &fnan, 4); memcpy(&pi.value, &finf, 4); memcpy(&pd.value, &fnan, 4);
+        run_case("window_nan", 0, m_payload, &pn);
+        run_case("emb_scales_nan", 0, m_payload, &ps);
+        run_case("enc_pos_inf", 0, m_payload, &pi);
+        run_case("dec_pos_nan", 0, m_payload, &pd);
+    } else if (is_cohere) {
         mut_t cm[] = {
             {NULL, 8, 0x7fffffff, 4, 0},                 /*  0 ntensors_huge */
             {NULL, 0, 0x54535455, 4, 0},                 /*  1 bad magic */

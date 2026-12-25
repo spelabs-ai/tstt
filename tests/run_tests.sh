@@ -25,8 +25,11 @@ $PY tests/mk_tiny_model.py "$T" >/dev/null || exit 1
 $PY tests/wav_cases.py "$T/wav" >/dev/null || exit 1
 has_cohere=0
 if build/asan/tstt -m "$T/tinycohere.q8.tstt" "$T/wav/float32_1s.wav" >/dev/null 2>&1; then has_cohere=1; fi
+has_whisper=0
+if build/asan/tstt -m "$T/tinywhisper.q8.tstt" "$T/wav/float32_1s.wav" >/dev/null 2>&1; then has_whisper=1; fi
 TINY_LIST="tiny.f32 tiny.q8 tiny.q4 tinyfc.f32 tinyfc.q8 tinyfc.q4 tinytdt.f32 tinytdt.q8 tinytdt.q4 tinytdt.f16"
 [ "$has_cohere" -eq 1 ] && TINY_LIST="$TINY_LIST tinycohere.f32 tinycohere.q8 tinycohere.q4 tinycohere.f16"
+[ "$has_whisper" -eq 1 ] && TINY_LIST="$TINY_LIST tinywhisper.f32 tinywhisper.q8 tinywhisper.q4 tinywhisper.f16"
 for tq in $TINY_LIST; do
     if run build/asan/test_loader "$T/$tq.tstt" --random 400 --tmp "$T/tmp"; then grep -E "^(PASS|FAIL)" "$T/out.txt" | sed "s|^|$tq: |"
     else echo "FAIL $tq"; grep -E "FAIL" "$T/out.txt"; fail=1; fi
@@ -56,19 +59,22 @@ LS=data/librispeech/test-clean/1089-134686-0000.wav
 nth=0
 COHERE_TH=""
 [ "$has_cohere" -eq 1 ] && COHERE_TH="$T/tinycohere.f32.tstt:$T/wav/float32_1s.wav $T/tinycohere.q8.tstt:$T/wav/float32_1s.wav $T/tinycohere.f16.tstt:$T/wav/float32_1s.wav"
+WHISPER_TH=""
+[ "$has_whisper" -eq 1 ] && WHISPER_TH="$T/tinywhisper.f32.tstt:$T/wav/float32_1s.wav $T/tinywhisper.q8.tstt:$T/wav/float32_1s.wav $T/tinywhisper.f16.tstt:$LS"
 for spec in "$T/tiny.f32.tstt:$T/wav/float32_1s.wav" "$T/tiny.q8.tstt:$T/wav/float32_1s.wav" \
             "$T/tinyfc.f32.tstt:$T/wav/float32_1s.wav" "$T/tinyfc.q8.tstt:$T/wav/float32_1s.wav" "$T/tinyfc.q8.tstt:$LS" \
             "$T/tinytdt.f32.tstt:$LS" "$T/tinytdt.q8.tstt:$LS" "$T/tinytdt.f16.tstt:$LS" \
-            $COHERE_TH \
+            $COHERE_TH $WHISPER_TH "models/whisper-tiny.q8.tstt:$LS" \
             "models/pk110t.q8.tstt:$LS" \
             "models/pk110t.f16.tstt:$LS" \
             "models/ctc_small.f32.tstt:$LS" "models/ctc_small.q8.tstt:$LS" "models/ctc_small.q4gptq.tstt:$LS" \
             "models/pk110.q8.tstt:$LS" "models/tiny.q8.tstt:$LS" "models/accurate.q8.tstt:$LS"; do
-    mdl=${spec%%:*}; wav=${spec#*:}
+    mdl=${spec%%:*}; wav=${spec#*:}; flag=
+    case $wav in *:*) flag=${wav#*:}; wav=${wav%%:*};; esac
     [ -f "$mdl" ] && [ -f "$wav" ] || { echo "skip threads $mdl (not present)"; continue; }
     for t in 1 2 3; do
         rm -rf "$T/dump$t"; mkdir -p "$T/dump$t"
-        run build/asan/tstt -m "$mdl" -t $t --dump "$T/dump$t" "$wav" || { echo "FAIL: threads -t $t $mdl"; fail=1; }
+        run build/asan/tstt -m "$mdl" $flag -t $t --dump "$T/dump$t" "$wav" || { echo "FAIL: threads -t $t $mdl $flag"; fail=1; }
         grep -v '^\[tstt\]' "$T/out.txt" > "$T/dump$t/transcript.txt"
     done
     for t in 2 3; do
@@ -84,13 +90,13 @@ echo "threads: $nth models, all activations and transcripts bit-identical for -t
 #    as the plain file; loader mutations; a sum out of range must be rejected (exit 1, no sanitizer report)
 nrs=0
 RW=$LS; [ -f "$RW" ] || RW="$T/wav/float32_1s.wav"
-for b in tiny.q8 tinytdt.q8; do
+for b in tiny.q8 tinytdt.q8 $([ "$has_whisper" -eq 1 ] && echo tinywhisper.q8); do
     $PY tools/add_rowsums.py "$T/$b.tstt" "$T/$b.rs.tstt" >/dev/null || { echo "FAIL: add_rowsums $b"; fail=1; continue; }
     for v in "$b" "$b.rs"; do
         rm -rf "$T/dump-$v"; mkdir -p "$T/dump-$v"
         run build/asan/tstt -m "$T/$v.tstt" --dump "$T/dump-$v" "$RW" || { echo "FAIL: row sums $v"; fail=1; }
         grep -v '^\[tstt\]' "$T/out.txt" > "$T/dump-$v/transcript.txt"
-        grep -q 'row sums from file' "$T/out.txt" && vnni=1 || vnni=0
+        grep -q 'row sums[ :]' "$T/out.txt" && vnni=1 || vnni=0
     done
     for f in "$T/dump-$b"/*; do
         cmp -s "$f" "$T/dump-$b.rs/$(basename "$f")" || { echo "FAIL: $b with row sums: $(basename "$f") differs"; fail=1; }

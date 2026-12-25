@@ -7,6 +7,13 @@
 #error "tstt reads the little-endian .tstt format by pointer cast; big-endian targets are not supported"
 #endif
 
+/* Loaders: compiled for size. Never on a function that the forward pass calls: GCC then treats all code after the call as cold. */
+#if defined(__GNUC__) || defined(__clang__)
+#define TSTT_COLD __attribute__((cold, noinline))
+#else
+#define TSTT_COLD
+#endif
+
 /* A weight matrix W[N][K] (row-major, PyTorch Linear layout). Either f32, f16 (IEEE half, used by the f16 GEMM), or
  * int8 with one f32 scale per (row, group of G along K). Per-channel int8 is simply G == K. */
 typedef struct {
@@ -15,7 +22,7 @@ typedef struct {
     const int8_t *q;  /* int8 weights, or NULL */
     const float *s;   /* scales [N][K/G] */
     const uint16_t *h; /* f16 weights, or NULL */
-    /* int8 per-channel only, optional: wsum[n] = sum_k q[n][k]. Lets the AVX-VNNI table use unsigned activations
+    /* int8 per-channel only, optional: wsum[n] = sum_k q[n][k]. Lets the AVX-VNNI and AVX-512 tables use unsigned activations
      * (x + 128) with vpdpbusd and subtract 128 * wsum[n] (exact), instead of a sign fix-up per instruction. Set at
      * load (and per attention head) only when the kernel table has gemm_q8u; NULL elsewhere. */
     const int32_t *wsum;
@@ -59,6 +66,20 @@ static inline float tstt_fexp(float x) {
     return p * sc.f;
 }
 
+/* The output of an int8 GEMM, W X^T, kept as its exact integer sums instead of floats, for use as the packed right operand of
+ * an attention product. Nearly all sums fit in 16 bits. In vectors of 16 where one does not, the bits above follow in a second
+ * plane, so 2.2 to 2.7 bytes per value hold what took 4, and the floats the GEMM would have returned are rebuilt exactly.
+ * Value [k][n]: keys (rows k are GEMM outputs, columns n frames)   (sum * rs[k]) * cs[n]
+ *               values (rows k are frames, columns n GEMM outputs) b[n] + (sum * cs[n]) * rs[k] */
+typedef struct {
+    const int16_t *lo;   /* [N / 16][K][16]: the sum, or its low 16 bits in a wide vector */
+    const uint8_t *wide; /* [N / 16][(K + 7) / 8]: bit k = 1 if vector k of panel p is wide */
+    const int8_t *hi;    /* sum >> 16 of the wide vectors, 16 bytes each, in order */
+    const uint32_t *off; /* [N / 16]: number of wide vectors before each panel */
+    const float *rs, *cs, *b; /* b: values only, may be NULL */
+    int values; /* 0: keys, 1: values, 2: values accumulating into y */
+} tstt_ipack_t;
+
 /* Compute kernels. src/kernels.c is compiled once per instruction set (e.g. NEON and NEON+dotprod on arm64,
  * AVX2+FMA and baseline on x86-64); each object exports one table, and src/dispatch.c picks one at load time from
  * the CPU features. Shapes: GEMM Y[M][N] = X[M][K] W^T (+ bias); K % 4 == 0 (f32) or K % 16 == 0 (int8). */
@@ -87,14 +108,14 @@ typedef struct tstt_kernels {
     /* Subsampling front convolutions (model.c), any C. Each output is accumulated as b, then + w * x for the taps in
      * (kh, kw) order, skipping taps outside the input, with the platform's contraction (fused on arm64, mul then add
      * on x86, where the library is built without FMA), so every table gives the result model.c always gave.
-     * conv0: Conv2d(1 -> C, 3x3, stride 2, pad 1) + ReLU, output time row t: o[f][c] for f < (F0 - 1) / 2 + 1, from
+     * conv0: Conv2d(1 -> C, 3x3, stride 2, pad 1) (+ ReLU), output time row t: o[f][c] for f < (F0 - 1) / 2 + 1, from
      *   mel[T][F0]; w[kh * 3 + kw][c].
      * dw3x3s2: depthwise 3x3, stride 2, pad 1 (frequency), one output row o[Fo][C] from the three input rows
      *   in[kh][Fi][C] (kh = 0..2, contiguous); w[kh * 3 + kw][c]. */
-    void (*conv0)(const float *mel, int T, int F0, int t, int C, const float *w, const float *b, float *o);
+    void (*conv0)(const float *mel, int T, int F0, int t, int C, const float *w, const float *b, int relu, float *o);
     void (*dw3x3s2)(const float *in, int Fi, int Fo, int C, const float *w, const float *b, float *o);
     /* Per-channel int8 GEMM with unsigned activations Xu = Xq + 128 (bytes Xq ^ 0x80) and W->wsum set; NULL in tables
-     * without it (all but AVX-VNNI). Same results as gemm_q8 bit for bit (exact integer part, same epilogue). */
+     * without it (all but AVX-VNNI and AVX-512). Same results as gemm_q8 bit for bit (exact integer part, same epilogue). */
     void (*gemm_q8u)(const mat_t *W, const float *bias, const uint8_t *Xu, const float *xs, int M, float *Y, int n0, int n1);
     /* int4 -> per-channel int8 at load, one row (model.c q4_to_per_channel): p = K/2 packed bytes (low nibble first),
      * sg = the K/G group scales (G % 16 == 0). With amax = max_g max|q| * |sg[g]| and inv = 127 / amax (0 if amax is
@@ -105,6 +126,15 @@ typedef struct tstt_kernels {
     /* TDT prediction LSTM cell on the table's exp (TSTT_FLAG_FAST_LSTM; model.c uses libm expf / tanhf otherwise):
      * gates [4H] (i, f, g, o) -> c, h [H] updated in place */
     void (*lstm_cell)(const float *gates, float *c, float *h, int H);
+    /* x = x * Phi(x), the exact (erf) GELU to < 1.5e-6 absolute (f32 PyTorch: 1.2e-6). NULL without TSTT_WHISPER. */
+    void (*gelu)(float *x, int n);
+    /* f32 product with a packed right operand, for attention: Y[m][n] = sum_k X[m][k] * P[n / 16][k][n % 16], n < N,
+     * N % 16 == 0, any K; rows of X / Y are ldx / ldy floats apart. No horizontal sums, so about twice as fast as gemm_f32
+     * at K = 64. k ascending per output in every tile: independent of M. NULL without TSTT_WHISPER. */
+    void (*gemm_packed)(const float *P, int K, int N, const float *X, int ldx, int M, float *Y, int ldy);
+    /* y[n] = sum_k x[k] * P[k][n], n < N (N % 16 == 0): gemm_packed for one row and a tstt_ipack_t operand, with the same
+     * result bit for bit. NULL without TSTT_WHISPER. */
+    void (*gemm_ipack)(const tstt_ipack_t *P, int K, int N, const float *x, float *y);
 } tstt_kernels;
 
 extern const tstt_kernels tstt_kernels_default; /* single-ISA builds */
@@ -127,15 +157,24 @@ typedef struct {
     tstt_pool *pool;
     qbuf_t qb;
     qbuf_t qa; /* activations quantized ahead of their GEMM (tstt_quantize / tstt_gemm_silu_quant callers) */
-    int err;   /* set on out of memory */
+    int err;      /* set on out of memory */
+    int gemv_min; /* optional override for M <= 2 parallel threshold (0 = default) */
 } tstt_ctx;
 int tstt_qbuf_reserve(qbuf_t *qb, int M, int K); /* 0 or -1 (out of memory) */
 void tstt_row_sums(const int8_t *q, int N, int K, int32_t *out); /* out[n] = sum_k q[n][k] (mat_t.wsum) */
 void tstt_qbuf_free(qbuf_t *qb);
 
-/* Y = X W^T + bias through the kernel table (quantizes X for int8 weights; Accelerate for f32 when enabled). With a
+/* Y = X W^T + bias through the kernel table (quantizes X for int8 weights). With a
  * pool, large GEMMs are split along N into 16-column blocks; the result is the same for any thread count. */
-const char *tstt_gemm_backend(void); /* "" or " f32-gemm=accelerate" */
+/* One head of attention through cblas_sgemm (TSTT_ACCELERATE builds; NULL otherwise): att[M][dk] = softmax(q K) V with keys K [dk][ldk]
+ * (column = key), values V [T][ldv], queries q [M][ldq]; zero: T zeros, S: scratch [M][al16(T)]. Several times faster than gemm_packed:
+ * the matrix unit of Apple CPUs is used. For M >= 4 the bits are the same (every output is one chain of fused multiply-adds
+ * over ascending k there too; tests/test_kernels.c checks it), but Accelerate does not promise that. */
+typedef void (*tstt_attend_fn)(const tstt_kernels *k, const float *K, int ldk, const float *V, int ldv, int dk, int T, const float *q, int ldq,
+                               int M, float *att, int lda, const float *zero, float *S);
+extern const tstt_attend_fn tstt_attend_blas;
+/* tstt_attend_blas if it gives the same bits as gemm_packed on this CPU with table k (checked once per table, about 1 ms), else NULL */
+tstt_attend_fn tstt_attend_pick(const tstt_kernels *k);
 int tstt_gemm(tstt_ctx *c, const mat_t *W, const float *bias, const float *X, int M, float *Y);
 /* tstt_gemm with options: xq = X already quantized (int8 W; in the format tstt_gemm_u8 says), and acc: acc += Y after
  * each column block (the residual add; same per-element x + y as the add kernel) */
@@ -145,10 +184,12 @@ int tstt_gemm_u8(const tstt_ctx *c, const mat_t *W);  /* tstt_gemm runs W on uns
 int tstt_quantize(tstt_ctx *c, const float *X, int M, int K, int u8, qbuf_t *qb); /* rows of X -> qb, in parallel */
 /* several GEMMs of the same X, quantized once and run as one parallel job (n <= 4) */
 int tstt_gemm_multi(tstt_ctx *c, int n, const mat_t *const *W, const float *const *bias, const float *X, int M, float *const *Y);
-/* out = quantize(silu(X W^T + b)) per row (u8out: as x + 128), strip by strip of `rows` rows in strip[thread]
- * (rows x W->N floats each); W int8. Same values as tstt_gemm + silu + quantize. */
-int tstt_gemm_silu_quant(tstt_ctx *c, const mat_t *W, const float *bias, const float *X, int M, int u8out, qbuf_t *out,
-                         float *const *strip, int rows);
+/* several int8 GEMMs on pre-quantized inputs (one qbuf per job, n <= 4), run as one parallel job */
+int tstt_gemm_multi_q(tstt_ctx *c, int n, const mat_t *const *W, const float *const *bias, const qbuf_t *const *xq, int M, float *const *Y);
+/* out = quantize(act(X W^T + b)) per row (u8out: as x + 128), strip by strip of `rows` rows in strip[thread]
+ * (rows x W->N floats each); W int8; act: the kernel table's silu or gelu. Same values as tstt_gemm + act + quantize. */
+int tstt_gemm_act_quant(tstt_ctx *c, void (*act)(float *x, int n), const mat_t *W, const float *bias, const float *X, int M,
+                        int u8out, qbuf_t *out, float *const *strip, int rows);
 /* Split [0, n) into pieces of at least `grain` (a multiple of `align`) and run fn over them in parallel. */
 void tstt_parallel_for(tstt_pool *p, int n, int align, int grain, void (*fn)(void *arg, int i0, int i1), void *arg);
 
@@ -166,6 +207,14 @@ int tstt_mel_frames_cohere(int L);
 void tstt_mel_range_cohere_s(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1,
                              float *mel, float *scr);
 void tstt_mel_normalize_n(float *mel, int T, int n_mel);
+#endif
+#ifdef TSTT_WHISPER
+#define TSTT_WMEL_SCRATCH_FLOATS 1401 /* 400 (frame) + 201 (power) + 2 x (200 re + 200 im) */
+void tstt_frontend_init_whisper(void);
+int tstt_mel_frames_whisper(int L, int T); /* the first frames of a T-frame window that contain audio; the rest is padding */
+void tstt_mel_range_whisper(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1,
+                            float *mel, float *scr);
+void tstt_mel_finish_whisper(float *mel, int Ta, int T, int n_mel); /* fill padding rows [Ta, T), clamp and scale */
 #endif
 
 #endif

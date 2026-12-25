@@ -23,8 +23,9 @@ output of `make test` and the timing line of `build/tstt` on a few files is very
    `tools/bench.py acc`). If a change must alter results, say so in the PR and show the WER before and after.
 3. **Measure speed claims** with `tools/bench.py speed` on an idle machine, before and after, and include the
    numbers (and the CPU) in the PR.
-4. **Keep it dependency-free.** The engine is C99 with libc and libm only; optional platform features (like
-   Accelerate on macOS) go behind a build flag.
+4. **Keep it dependency-free.** The engine is C99 with libc and libm only. The one exception is Accelerate on macOS
+   arm64, a system framework, used for the Whisper encoder attention only after a check at load that it gives the same
+   bits (`make ACCELERATE=0` builds without it). Other platform libraries need the same: a build flag and identical output.
 5. **New kernels** go in `src/kernels.c` over the `simd.h` abstraction, with a test against the scalar reference in
    `tests/test_kernels.c`.
 6. **Model files are untrusted input.** Any new field in the `.tstt` format needs validation at load and a case in

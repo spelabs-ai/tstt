@@ -1,6 +1,6 @@
 /* Tiny 4-lane SIMD abstraction so every kernel is written once.
  *   vf  : 4 x f32            vi : 4 x i32 accumulator        vb : 16 x i8 operand (pre-widened where needed)
- * Backends: ARM NEON (+dotprod if available), x86 AVX2+FMA (+AVX-VNNI), WASM SIMD128 (+relaxed SIMD), portable scalar.
+ * Backends: ARM NEON (+dotprod if available), x86 AVX2+FMA and SSE2, WASM SIMD128 (+relaxed SIMD), portable scalar.
  * Define TSTT_SCALAR to force the scalar reference path. Define TSTT_NO_DOTPROD to use the ARMv8.0 int8 path even
  * when the compiler targets dotprod (Apple clang's default arm64 target does).
  *
@@ -15,6 +15,21 @@
 #include <stdint.h>
 #include <string.h>
 #include "internal.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TSTT_AI static inline __attribute__((always_inline))
+#else
+#define TSTT_AI static inline
+#endif
+/* Register tiles are written as loops over constant MR / NR. They must be unrolled completely so the accumulator
+ * arrays live in registers: clang does that at -O2, GCC (no loop unrolling at -O2) needs to be told. */
+#if defined(__clang__)
+#define UNROLL _Pragma("unroll")
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#define UNROLL _Pragma("GCC unroll 32")
+#else
+#define UNROLL
+#endif
 
 #define TSTT_EXP_LO (-87.0f)
 #define TSTT_EXP_HI 88.0f
@@ -55,10 +70,13 @@ static inline vf vf_max(vf a, vf b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
 static inline float vf_sum(vf a) { return vaddvq_f32(a); }
 static inline float vf_hmax(vf a) { return vmaxvq_f32(a); }
 static inline vf vf_hsum4(vf a, vf b, vf c, vf d) { return vpaddq_f32(vpaddq_f32(a, b), vpaddq_f32(c, d)); }
-static inline vf vf_exp(vf x) {
+static inline __attribute__((always_inline)) vf vf_exp_x(vf x, const int neg) { /* neg: x <= 0 or NaN, the same result with less work */
+    vf h = vdupq_n_f32(-0.5f);
     x = vbslq_f32(vcgtq_f32(x, vdupq_n_f32(TSTT_EXP_LO)), x, vdupq_n_f32(TSTT_EXP_LO));
-    x = vbslq_f32(vcltq_f32(x, vdupq_n_f32(TSTT_EXP_HI)), x, vdupq_n_f32(TSTT_EXP_HI));
-    const vf h = vbslq_f32(vcgeq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(0.5f), vdupq_n_f32(-0.5f));
+    if (!neg) {
+        x = vbslq_f32(vcltq_f32(x, vdupq_n_f32(TSTT_EXP_HI)), x, vdupq_n_f32(TSTT_EXP_HI));
+        h = vbslq_f32(vcgeq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(0.5f), h);
+    }
     const int32x4_t ni = vcvtq_s32_f32(vfmaq_n_f32(h, x, TSTT_LOG2E));
     const vf n = vcvtq_f32_s32(ni);
     const vf r = vfmaq_n_f32(vfmsq_n_f32(x, n, TSTT_EXP_C1), n, TSTT_EXP_C2);
@@ -71,6 +89,9 @@ static inline vf vf_exp(vf x) {
     p = vaddq_f32(vfmaq_f32(r, vmulq_f32(p, r), r), vdupq_n_f32(1.f));
     return vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23)));
 }
+static inline vf vf_exp(vf x) { return vf_exp_x(x, 0); }
+#define vp_exp_neg(x) vf_exp_x(x, 1)
+#define vp_dup vld1q_dup_f32 /* a load; vdupq_n_f32 of a float in a register would occupy an arithmetic unit */
 static inline void vf_qstore16(int8_t *q, vf a, vf b, vf c, vf d) {
     const int16x8_t lo = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(a)), vqmovn_s32(vcvtnq_s32_f32(b)));
     const int16x8_t hi = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(c)), vqmovn_s32(vcvtnq_s32_f32(d)));
@@ -162,6 +183,9 @@ static inline vi vi_hsum4(vi a, vi b, vi c, vi d) { return _mm_hadd_epi32(_mm_ha
 /* 8-lane exp for the 256-bit elementwise kernels (kernels.c, TSTT_X86_256): the same operations as vf_exp lane by lane,
  * so bit-identical to vf_exp and tstt_fexp */
 #define TSTT_X86_256 1
+#ifdef __AVX512F__
+#define TSTT_X86_512 1 /* kernels_x86_avx512.c */
+#endif
 static inline __m256 vf8_exp(__m256 x) {
     const __m256 lo = _mm256_set1_ps(TSTT_EXP_LO), hi = _mm256_set1_ps(TSTT_EXP_HI);
     x = _mm256_blendv_ps(lo, x, _mm256_cmp_ps(x, lo, _CMP_GT_OQ));
@@ -179,14 +203,82 @@ static inline __m256 vf8_exp(__m256 x) {
     p = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(p, r), r, r), _mm256_set1_ps(1.f));
     return _mm256_mul_ps(p, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23)));
 }
-/* 32 int8 values: lrintf + saturation as vf_qstore16 (packs work per 128-bit lane; the permute restores the order),
- * optionally ^ 0x80 (unsigned x + 128 for gemm_q8u) */
-static inline void vf8_qstore32(int8_t *q, __m256 a, __m256 b, __m256 c, __m256 d, __m256i x) {
+/* 32 int8 values: lrintf + saturation as vf_qstore16 (packs work per 128-bit lane; the permute restores the order) */
+static inline void vf8_qstore(int8_t *q, __m256 a, __m256 b, __m256 c, __m256 d) {
     const __m256i ab = _mm256_packs_epi32(_mm256_cvtps_epi32(a), _mm256_cvtps_epi32(b)); /* a0-3 b0-3 | a4-7 b4-7 */
     const __m256i cd = _mm256_packs_epi32(_mm256_cvtps_epi32(c), _mm256_cvtps_epi32(d));
     const __m256i v = _mm256_packs_epi16(ab, cd); /* dwords: a0-3 b0-3 c0-3 d0-3 | a4-7 b4-7 c4-7 d4-7 */
-    _mm256_storeu_si256((__m256i *)q, _mm256_xor_si256(_mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)), x));
+    _mm256_storeu_si256((__m256i *)q, _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
 }
+
+#elif defined(__SSE2__)
+/* baseline x86-64: no fused multiply-add (as TSTT_FMAF there), int8 operands widened to 16 bits at load */
+#include <emmintrin.h>
+#define TSTT_SIMD_NAME "x86-64-base"
+#define TSTT_X86_SSE2 1
+typedef __m128 vf;
+typedef __m128i vi;
+typedef struct { __m128i lo, hi; } vb;
+static inline vf vf_zero(void) { return _mm_setzero_ps(); }
+static inline vf vf_set1(float s) { return _mm_set1_ps(s); }
+static inline vf vf_load(const float *p) { return _mm_loadu_ps(p); }
+static inline void vf_store(float *p, vf a) { _mm_storeu_ps(p, a); }
+static inline vf vf_fma(vf acc, vf a, vf b) { return _mm_add_ps(acc, _mm_mul_ps(a, b)); }
+static inline vf vf_fma_s(vf acc, vf a, float s) { return _mm_add_ps(acc, _mm_mul_ps(a, _mm_set1_ps(s))); }
+static inline vf vf_add(vf a, vf b) { return _mm_add_ps(a, b); }
+static inline vf vf_sub(vf a, vf b) { return _mm_sub_ps(a, b); }
+static inline vf vf_mul(vf a, vf b) { return _mm_mul_ps(a, b); }
+static inline vf vf_div(vf a, vf b) { return _mm_div_ps(a, b); }
+static inline vf vf_mul_s(vf a, float s) { return _mm_mul_ps(a, _mm_set1_ps(s)); }
+static inline vf vf_abs(vf a) { return _mm_andnot_ps(_mm_set1_ps(-0.f), a); }
+static inline vf vf_max(vf a, vf b) { return _mm_max_ps(a, b); } /* maxps is a > b ? a : b */
+static inline vf vf_hsum4(vf a, vf b, vf c, vf d) {
+    const vf ab = _mm_add_ps(_mm_shuffle_ps(a, b, 0x88), _mm_shuffle_ps(a, b, 0xdd)); /* a0+a1 a2+a3 b0+b1 b2+b3 */
+    const vf cd = _mm_add_ps(_mm_shuffle_ps(c, d, 0x88), _mm_shuffle_ps(c, d, 0xdd));
+    return _mm_add_ps(_mm_shuffle_ps(ab, cd, 0x88), _mm_shuffle_ps(ab, cd, 0xdd));
+}
+static inline float vf_sum(vf a) { return _mm_cvtss_f32(vf_hsum4(a, a, a, a)); }
+static inline float vf_hmax(vf a) {
+    a = _mm_max_ps(a, _mm_movehl_ps(a, a));
+    a = _mm_max_ss(a, _mm_shuffle_ps(a, a, 1));
+    return _mm_cvtss_f32(a);
+}
+static inline vf vf_exp(vf x) {
+    x = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(TSTT_EXP_LO)), _mm_set1_ps(TSTT_EXP_HI));
+    const vf neg = _mm_and_ps(_mm_cmplt_ps(x, _mm_setzero_ps()), _mm_set1_ps(-0.f)); /* the sign of 0.5 (-0 counts as positive) */
+    const __m128i ni = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(TSTT_LOG2E)), _mm_or_ps(neg, _mm_set1_ps(0.5f))));
+    const vf n = _mm_cvtepi32_ps(ni);
+    const vf r = vf_fma(_mm_sub_ps(x, _mm_mul_ps(n, _mm_set1_ps(TSTT_EXP_C1))), n, _mm_set1_ps(TSTT_EXP_C2));
+    vf p = _mm_set1_ps(1.9875691500E-4f);
+    p = vf_fma(_mm_set1_ps(1.3981999507E-3f), p, r);
+    p = vf_fma(_mm_set1_ps(8.3334519073E-3f), p, r);
+    p = vf_fma(_mm_set1_ps(4.1665795894E-2f), p, r);
+    p = vf_fma(_mm_set1_ps(1.6666665459E-1f), p, r);
+    p = vf_fma(_mm_set1_ps(5.0000001201E-1f), p, r);
+    p = _mm_add_ps(vf_fma(r, _mm_mul_ps(p, r), r), _mm_set1_ps(1.f));
+    return _mm_mul_ps(p, _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(ni, _mm_set1_epi32(127)), 23)));
+}
+static inline void vf_qstore16(int8_t *q, vf a, vf b, vf c, vf d) {
+    const __m128i lo = _mm_packs_epi32(_mm_cvtps_epi32(a), _mm_cvtps_epi32(b));
+    const __m128i hi = _mm_packs_epi32(_mm_cvtps_epi32(c), _mm_cvtps_epi32(d));
+    _mm_storeu_si128((__m128i *)q, _mm_packs_epi16(lo, hi));
+}
+static inline vi vi_zero(void) { return _mm_setzero_si128(); }
+static inline vb vb_load(const int8_t *p) {
+    const __m128i x = _mm_loadu_si128((const __m128i *)p);
+    const vb r = {_mm_srai_epi16(_mm_unpacklo_epi8(x, x), 8), _mm_srai_epi16(_mm_unpackhi_epi8(x, x), 8)};
+    return r;
+}
+static inline vi vi_dot(vi acc, vb a, vb b) {
+    return _mm_add_epi32(acc, _mm_add_epi32(_mm_madd_epi16(a.lo, b.lo), _mm_madd_epi16(a.hi, b.hi)));
+}
+static inline vf vi_to_vf(vi a) { return _mm_cvtepi32_ps(a); }
+static inline vi vi_hsum4(vi a, vi b, vi c, vi d) {
+    const __m128i ab0 = _mm_unpacklo_epi32(a, b), ab1 = _mm_unpackhi_epi32(a, b), cd0 = _mm_unpacklo_epi32(c, d), cd1 = _mm_unpackhi_epi32(c, d);
+    const __m128i ab = _mm_add_epi32(ab0, ab1), cd = _mm_add_epi32(cd0, cd1); /* a0+a2 b0+b2 a1+a3 b1+b3 */
+    return _mm_add_epi32(_mm_unpacklo_epi64(ab, cd), _mm_unpackhi_epi64(ab, cd));
+}
+static inline int32_t vi_sum(vi a) { return _mm_cvtsi128_si32(vi_hsum4(a, a, a, a)); }
 
 #elif defined(__wasm_simd128__)
 #include <wasm_simd128.h>
@@ -290,11 +382,7 @@ static inline vi vi_hsum4(vi a, vi b, vi c, vi d) {
 #endif
 
 #ifdef TSTT_SCALAR_PATH
-#if defined(__x86_64__) && !defined(TSTT_SCALAR)
-#define TSTT_SIMD_NAME "x86-64-base" /* scalar code; the compiler may auto-vectorize it with SSE2 */
-#else
 #define TSTT_SIMD_NAME "scalar"
-#endif
 typedef struct { float v[4]; } vf;
 typedef struct { int32_t v[4]; } vi;
 typedef struct { int8_t v[16]; } vb;
@@ -345,5 +433,72 @@ typedef vb va;
 static inline va va_load(const int8_t *p) { return vb_load(p); }
 static inline vi vi_dota(vi acc, va a, vb w) { return vi_dot(acc, a, w); }
 #endif
+
+/* vp: the widest float vector of the table, VP_N lanes, for kernels without horizontal sums (each element is computed as in
+ * the 4-lane version) */
+#if defined(TSTT_X86_512)
+typedef __m512 vp;
+#define VP_N 16
+#define vp_zero _mm512_setzero_ps
+#define vp_set1 _mm512_set1_ps
+#define vp_load _mm512_loadu_ps
+#define vp_store _mm512_storeu_ps
+#define vp_add _mm512_add_ps
+#define vp_sub _mm512_sub_ps
+#define vp_mul _mm512_mul_ps
+#define vp_div _mm512_div_ps
+#define vp_max _mm512_max_ps
+#define vp_fma(c, a, b) _mm512_fmadd_ps(a, b, c)
+#elif defined(TSTT_X86_256)
+typedef __m256 vp;
+#define VP_N 8
+#define vp_zero _mm256_setzero_ps
+#define vp_set1 _mm256_set1_ps
+#define vp_load _mm256_loadu_ps
+#define vp_store _mm256_storeu_ps
+#define vp_add _mm256_add_ps
+#define vp_sub _mm256_sub_ps
+#define vp_mul _mm256_mul_ps
+#define vp_div _mm256_div_ps
+#define vp_max _mm256_max_ps
+#define vp_abs(a) _mm256_andnot_ps(_mm256_set1_ps(-0.f), a)
+#define vp_fma(c, a, b) _mm256_fmadd_ps(a, b, c)
+#define vp_exp vf8_exp
+#define vp_qstore vf8_qstore /* 4 vectors -> 4 VP_N int8 values */
+#define vp_mac(c, a, b) _mm256_add_ps(c, _mm256_mul_ps(a, b)) /* c + a * b, unfused on every x86 table */
+static inline void vp_quads(const vp *s, vf *q) { for (int i = 0; i < 4; i++) q[i] = i % 2 ? _mm256_extractf128_ps(s[i / 2], 1) : _mm256_castps256_ps128(s[i / 2]); }
+#else
+typedef vf vp;
+#define VP_N 4
+#define vp_zero vf_zero
+#define vp_set1 vf_set1
+#define vp_load vf_load
+#define vp_store vf_store
+#define vp_add vf_add
+#define vp_sub vf_sub
+#define vp_mul vf_mul
+#define vp_div vf_div
+#define vp_max vf_max
+#define vp_abs vf_abs
+#define vp_fma vf_fma
+#define vp_exp vf_exp
+#define vp_qstore vf_qstore16
+#define vp_mac vf_fma
+static inline void vp_quads(const vp *s, vf *q) { for (int i = 0; i < 4; i++) q[i] = s[i]; }
+#endif
+#ifndef vp_dup
+#define vp_dup(p) vp_set1(*(p))
+#define vp_exp_neg vp_exp /* exp(x) for x <= 0 */
+#endif
+#define VP_P (16 / VP_N) /* vectors per 16 floats; vp_quads: them as 4 x vf */
+
+/* Summation order (all f32 GEMM paths, every tile shape): one vector accumulator per output, k ascending in steps of
+ * 4 with FMA, then (l0 + l1) + (l2 + l3), then + bias. So an output does not depend on the tile it falls in, on M,
+ * or on how the columns are split between threads: a frame gets the same result alone or inside a batch. */
+static inline float dot_f32(const float *a, const float *b, int n) {
+    vf acc = vf_zero();
+    for (int k = 0; k < n; k += 4) acc = vf_fma(acc, vf_load(a + k), vf_load(b + k));
+    return vf_sum(acc);
+}
 
 #endif

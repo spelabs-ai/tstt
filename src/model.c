@@ -106,6 +106,9 @@ struct tstt_model {
 #ifdef TSTT_COHERE
     struct cohere_model *cohere;
 #endif
+#ifdef TSTT_WHISPER
+    struct whisper_model *whisper;
+#endif
 #ifndef TSTT_NO_STDIO
     char dump_dir[512];
     char info[384];
@@ -128,9 +131,14 @@ struct tstt_state {
     uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
     size_t arena_cap;
     int arena_ext;
+#if defined(TSTT_COHERE) || defined(TSTT_WHISPER)
+    char lang[8];        /* "" = auto, else a code of the model's language table, e.g. "en" */
+#endif
 #ifdef TSTT_COHERE
-    char cohere_lang[8]; /* "" = auto ("unklang"), else 2-letter code e.g. "en" */
     int cohere_clean;    /* 0 = verbatim (default), 1 = clean */
+#endif
+#ifdef TSTT_WHISPER
+    int translate;       /* 0 = transcribe (default), 1 = translate to English */
 #endif
 };
 
@@ -190,7 +198,7 @@ static uint64_t n_elems(const tdir_t *t) { /* valid after check_entry */
 static int in_file(const tstt_model *m, uint64_t off, uint64_t n) { return off <= m->size && n <= m->size - off; }
 
 /* Structural checks of one directory entry, independent of what the tensor is used for. */
-static void check_entry(tstt_model *m, const tdir_t *t) {
+static TSTT_COLD void check_entry(tstt_model *m, const tdir_t *t) {
     char nm[65];
     memcpy(nm, t->name, 64);
     nm[64] = 0;
@@ -231,7 +239,7 @@ static const tdir_t *find(tstt_model *m, const char *name) {
 }
 
 /* f32 tensor with exactly `count` values */
-static const float *F32(tstt_model *m, const char *name, uint64_t count, int optional) {
+static TSTT_COLD const float *F32(tstt_model *m, const char *name, uint64_t count, int optional) {
     const tdir_t *t = find(m, name);
     if (!t) {
         if (!optional) fail(m, "missing tensor %s", name);
@@ -264,7 +272,7 @@ static int nib(unsigned v) { return v < 8 ? (int)v : (int)v - 16; } /* signed 4-
  * (about 2x faster than the grouped one). Per group, max|q * s| = max|q| * |s| exactly (rounding is monotone), and the
  * 16 possible values of round(q * s * inv) are tabulated, so every weight costs a table lookup; the result is the
  * same as evaluating (q * s) * inv per weight. */
-static void q4_to_per_channel(tstt_model *m, mat_t *w, const uint8_t *p, const uint8_t *hs, int8_t *q8, float *sg) {
+static TSTT_COLD void q4_to_per_channel(tstt_model *m, mat_t *w, const uint8_t *p, const uint8_t *hs, int8_t *q8, float *sg) {
     const int K = w->K, G = w->G, NG = K / G; /* G % 16 == 0: a group is a multiple of 8 bytes */
     float *rs = (float *)own(m, sizeof(float) * w->N);
     if (!rs) return;
@@ -301,7 +309,7 @@ static const uint8_t *q4_source(tstt_model *m, const tdir_t *t, uint8_t **tmp, c
 }
 
 /* Matrix [N][K]: f32, int8 per-channel / grouped, or int4 (unpacked to int8 at load). */
-static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
+static TSTT_COLD mat_t MAT(tstt_model *m, const char *name, int N, int K) {
     mat_t w;
     memset(&w, 0, sizeof w);
     const tdir_t *t = find(m, name);
@@ -409,7 +417,7 @@ static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
     return w;
 }
 
-static lin_t LIN(tstt_model *m, const char *prefix, int N, int K) {
+static TSTT_COLD lin_t LIN(tstt_model *m, const char *prefix, int N, int K) {
     char a[128], b[128]; /* prefix (< 96 chars) + ".w" */
     nm_join(a, sizeof a, prefix, ".w");
     nm_join(b, sizeof b, prefix, ".b");
@@ -418,7 +426,7 @@ static lin_t LIN(tstt_model *m, const char *prefix, int N, int K) {
     l.b = F32(m, b, (uint64_t)N, 0);
     return l;
 }
-static ln_t LN(tstt_model *m, const char *prefix, int d, int required) {
+static TSTT_COLD ln_t LN(tstt_model *m, const char *prefix, int d, int required) {
     char a[128], b[128]; /* prefix (< 96 chars) + ".w" */
     nm_join(a, sizeof a, prefix, ".g");
     nm_join(b, sizeof b, prefix, ".b");
@@ -429,7 +437,7 @@ static ln_t LN(tstt_model *m, const char *prefix, int d, int required) {
 
 #ifndef TSTT_NO_TDT
 /* TDT head: shapes from the hyper-parameters; tdt.cfg = bytes [max_symbols, n_durations, durations...] */
-static void load_tdt(tstt_model *m) {
+static TSTT_COLD void load_tdt(tstt_model *m) {
     const int H = m->tH, J = m->tJ, V1 = m->n_vocab + 1;
     const tdir_t *c = find(m, "tdt.cfg");
     if (!c || c->dtype != DT_BYTES || c->ndim != 1 || c->nbytes < 3) { fail(m, "missing or bad tdt.cfg"); return; }
@@ -454,36 +462,74 @@ struct cohere_model;
 static int cohere_load(tstt_model *m, const uint32_t *hp, int flags);
 static int cohere_find_lang(const struct cohere_model *c, const char *lang);
 #endif
+#ifdef TSTT_WHISPER
+struct whisper_model;
+static int whisper_load(tstt_model *m, const uint32_t *hp, int flags);
+static int whisper_find_lang(const struct whisper_model *c, const char *lang);
+static int whisper_can_translate(const struct whisper_model *c);
+#endif
 
-static tstt_model *init(tstt_model *m, int flags) {
+static TSTT_COLD void load_dir(tstt_model *m) { /* checks every tensor directory entry */
+    m->dir = (const tdir_t *)(m->base + HDR_SIZE);
+    for (int i = 0; i < m->n_tensors; i++) {
+        check_entry(m, &m->dir[i]);
+        if (m->err) return;
+        const size_t nl = strlen(m->dir[i].name); /* NUL-terminated within 64 bytes (check_entry) */
+        if (m->k->gemm_q8u && !(m->flags & TSTT_FLAG_NO_FILE_ROWSUMS) && nl > 3 && !memcmp(m->dir[i].name + nl - 3, ".ws", 3))
+            m->file_wsum = 1;
+    }
+}
+static TSTT_COLD void load_vocab(tstt_model *m) { /* n_vocab NUL-separated pieces */
+    const tdir_t *vt = find(m, "vocab");
+    if (!vt || vt->dtype != DT_BYTES || vt->ndim != 1) { fail(m, "missing vocab"); return; }
+    if (m->err || !(m->vocab = (const char **)own(m, sizeof(char *) * (size_t)m->n_vocab))) return;
+    const char *s = (const char *)(m->base + vt->offset), *end = s + vt->nbytes;
+    for (int i = 0; i < m->n_vocab; i++) {
+        const char *z = (const char *)memchr(s, 0, (size_t)(end - s));
+        if (!z) { fail(m, "vocab has fewer than %d pieces", m->n_vocab); return; }
+        m->vocab[i] = s;
+        s = z + 1;
+    }
+}
+static TSTT_COLD void load_conv0(tstt_model *m) {
+    m->c0_w = F32(m, "sub.conv0.w", 9ull * m->C, 0);
+    m->c0_b = F32(m, "sub.conv0.b", (uint64_t)m->C, 0);
+}
+static TSTT_COLD void load_dw_sub(tstt_model *m) { /* the depthwise and pointwise convolutions of the dw_striding subsampling */
+    for (int i = 0; i < 2; i++) {
+        char n[] = "sub.dw2.w";
+        n[6] = (char)('2' + i);
+        m->dw_w[i] = F32(m, n, 9ull * m->C, 0);
+        n[8] = 'b';
+        m->dw_b[i] = F32(m, n, (uint64_t)m->C, 0);
+        n[4] = 'p', n[5] = 'w', n[7] = 0;
+        m->pw[i] = LIN(m, n, m->C, m->C);
+    }
+}
+
+static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
     const uint8_t *b = m->base;
     m->flags = flags;
     m->k = tstt_pick_kernels(flags);
     if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { LOG_ERR("tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
     uint32_t hdr[18];
     memcpy(hdr, b + 4, sizeof hdr);
+    int (*load_s2s)(tstt_model *, const uint32_t *, int) = NULL; /* versions 3 and 4: encoder-decoder models */
 #ifdef TSTT_COHERE
-    if (hdr[0] != 1 && hdr[0] != 2 && hdr[0] != 3) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
-#else
-    if (hdr[0] != 1 && hdr[0] != 2) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
+    if (hdr[0] == 3) load_s2s = cohere_load;
 #endif
+#ifdef TSTT_WHISPER
+    if (hdr[0] == 4) load_s2s = whisper_load;
+#endif
+    if (hdr[0] != 1 && hdr[0] != 2 && !load_s2s) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
     if (hdr[1] < 1 || hdr[1] > (m->size - HDR_SIZE) / sizeof(tdir_t)) { LOG_ERR("tstt: bad tensor count %u\n", hdr[1]); tstt_free(m); return NULL; }
     m->n_tensors = (int)hdr[1];
     const uint32_t *hp = hdr + 2;
-#ifdef TSTT_COHERE
-    if (hdr[0] == 3) {
-        m->dir = (const tdir_t *)(b + HDR_SIZE);
-        for (int i = 0; i < m->n_tensors && !m->err; i++) {
-            check_entry(m, &m->dir[i]);
-            if (m->err) break;
-            const size_t nl = strlen(m->dir[i].name);
-            if (m->k->gemm_q8u && !(flags & TSTT_FLAG_NO_FILE_ROWSUMS) && nl > 3 && !memcmp(m->dir[i].name + nl - 3, ".ws", 3))
-                m->file_wsum = 1;
-        }
-        if (m->err || cohere_load(m, hp, flags) != 0 || m->err) { tstt_free(m); return NULL; }
+    if (load_s2s) {
+        load_dir(m);
+        if (m->err || load_s2s(m, hp, flags) != 0 || m->err) { tstt_free(m); return NULL; }
         return m;
     }
-#endif
     m->n_layers = (int)hp[0]; m->d = (int)hp[1]; m->H = (int)hp[2]; m->dff = (int)hp[3]; m->ksz = (int)hp[4];
     m->n_vocab = (int)hp[9];
     m->sub_type = (int)hp[13]; m->C = (int)hp[11];
@@ -501,36 +547,18 @@ static tstt_model *init(tstt_model *m, int flags) {
         tstt_free(m);
         return NULL;
     }
-    m->dir = (const tdir_t *)(b + HDR_SIZE);
-    for (int i = 0; i < m->n_tensors && !m->err; i++) {
-        check_entry(m, &m->dir[i]);
-        if (m->err) break;
-        const size_t nl = strlen(m->dir[i].name); /* NUL-terminated within 64 bytes (check_entry) */
-        if (m->k->gemm_q8u && !(flags & TSTT_FLAG_NO_FILE_ROWSUMS) && nl > 3 && !memcmp(m->dir[i].name + nl - 3, ".ws", 3))
-            m->file_wsum = 1;
-    }
+    load_dir(m);
     if (m->err) { tstt_free(m); return NULL; }
 
     const int d = m->d, dff = m->dff, V = m->n_vocab + 1, C = m->C;
     m->window = F32(m, "fe.window", WIN, 0);
     m->fb = F32(m, "fe.fb", (uint64_t)NMEL * (NFFT / 2 + 1), 0);
-    m->c0_w = F32(m, "sub.conv0.w", 9ull * C, 0);
-    m->c0_b = F32(m, "sub.conv0.b", (uint64_t)C, 0);
+    load_conv0(m);
     if (m->sub_type == SUB_STRIDING) {
         m->c2 = LIN(m, "sub.conv2", d, 9 * d);
         m->sub_out = LIN(m, "sub.out", d, NMEL / 4 * d);
     } else {
-        for (int i = 0; i < 2; i++) {
-            char a[32], b[32], c[32];
-            char *pa = nm_u32(nm_put(a, a + sizeof a, "sub.dw"), a + sizeof a, (unsigned)(i + 2));
-            nm_put(pa, a + sizeof a, ".w");
-            char *pb = nm_u32(nm_put(b, b + sizeof b, "sub.dw"), b + sizeof b, (unsigned)(i + 2));
-            nm_put(pb, b + sizeof b, ".b");
-            nm_u32(nm_put(c, c + sizeof c, "sub.pw"), c + sizeof c, (unsigned)(i + 2));
-            m->dw_w[i] = F32(m, a, 9ull * C, 0);
-            m->dw_b[i] = F32(m, b, (uint64_t)C, 0);
-            m->pw[i] = LIN(m, c, C, C);
-        }
+        load_dw_sub(m);
         m->sub_out = LIN(m, "sub.out", d, NMEL / 8 * C);
     }
 #ifdef TSTT_NO_TDT
@@ -563,23 +591,13 @@ static tstt_model *init(tstt_model *m, int flags) {
     if (m->tH) load_tdt(m);
     m->no_wsum = 0;
 #endif
-    const tdir_t *vt = find(m, "vocab");
-    if (!vt || vt->dtype != DT_BYTES || vt->ndim != 1) fail(m, "missing vocab");
+    load_vocab(m);
     if (m->err) { tstt_free(m); return NULL; }
 #ifdef TSTT_NO_TDT
     m->tdt = 0;
 #else
     m->tdt = m->tH && !(flags & TSTT_FLAG_CTC);
 #endif
-    m->vocab = (const char **)own(m, sizeof(char *) * m->n_vocab);
-    if (!m->vocab) { tstt_free(m); return NULL; }
-    const char *s = (const char *)(m->base + vt->offset), *end = s + vt->nbytes;
-    for (int i = 0; i < m->n_vocab; i++) { /* bounded walk over NUL-separated pieces */
-        const char *z = (const char *)memchr(s, 0, (size_t)(end - s));
-        if (!z) { LOG_ERR("tstt: vocab has fewer than %d pieces\n", m->n_vocab); tstt_free(m); return NULL; }
-        m->vocab[i] = s;
-        s = z + 1;
-    }
     m->attn_q8 = m->quantized && !(flags & TSTT_FLAG_F32_ATTENTION);
     m->ffn_fused = 1;
     for (int i = 0; i < m->n_layers; i++)
@@ -602,9 +620,9 @@ static tstt_model *init(tstt_model *m, int flags) {
     char head[64];
     if (m->tdt) snprintf(head, sizeof head, "tdt(pred=%d,joint=%d,durations=%d)", m->tH, m->tJ, m->n_dur);
     else snprintf(head, sizeof head, "ctc%s", m->tH ? " (file also has tdt)" : "");
-    snprintf(m->info, sizeof m->info, "%s L=%d d=%d H=%d ff=%d k=%d vocab=%d head=%s weights=%s%s attention=%s kernels=%s%s",
+    snprintf(m->info, sizeof m->info, "%s L=%d d=%d H=%d ff=%d k=%d vocab=%d head=%s weights=%s%s attention=%s kernels=%s",
              m->sub_type == SUB_STRIDING ? "conformer" : "fastconformer", m->n_layers, m->d, m->H, m->dff, m->ksz, m->n_vocab, head, wdesc, (flags & TSTT_FLAG_DEQUANT) ? " (dequantized to f32)" : "",
-             m->attn_q8 ? "int8" : "f32", m->k->name, tstt_gemm_backend());
+             m->attn_q8 ? "int8" : "f32", m->k->name);
 #endif
     return m;
 }
@@ -702,7 +720,7 @@ int tstt_state_set_threads(tstt_state *st, int n) {
     if (n == st->nthreads && (n == 1 || st->ctx.pool)) return n;
     tstt_pool_free(st->ctx.pool);
     st->ctx.pool = NULL;
-    for (int i = 0; st->tctx && i < st->nthreads; i++) tstt_qbuf_free(&st->tctx[i].qb);
+    for (int i = 0; st->tctx && i < st->nthreads; i++) tstt_qbuf_free(&st->tctx[i].qb), tstt_qbuf_free(&st->tctx[i].qa);
     free(st->tctx);
     st->tctx = NULL;
     st->nthreads = 1;
@@ -740,14 +758,35 @@ int tstt_set_threads(tstt_model *m, int n) { return m ? tstt_state_set_threads(m
 int tstt_get_threads(const tstt_model *m) { return m ? tstt_state_get_threads(m->def) : 0; }
 int tstt_state_set_language(tstt_state *st, const char *lang) {
     if (!st) return -1;
+#if defined(TSTT_COHERE) || defined(TSTT_WHISPER)
+    int known = 0, ok = 0;
+    const int autod = !lang || !lang[0] || strcmp(lang, "auto") == 0;
 #ifdef TSTT_COHERE
-    if (!st->m || !st->m->cohere) return 0;
-    if (!lang || !lang[0] || strcmp(lang, "auto") == 0) { st->cohere_lang[0] = 0; return 0; }
-    if (cohere_find_lang(st->m->cohere, lang) < 0) return -1;
-    strncpy(st->cohere_lang, lang, sizeof(st->cohere_lang) - 1);
-    st->cohere_lang[sizeof(st->cohere_lang) - 1] = 0;
+    if (st->m && st->m->cohere) known = 1, ok = autod || cohere_find_lang(st->m->cohere, lang) >= 0;
+#endif
+#ifdef TSTT_WHISPER
+    if (st->m && st->m->whisper) known = 1, ok = autod || whisper_find_lang(st->m->whisper, lang) >= 0;
+#endif
+    if (!known) return 0;
+    if (!ok) return -1;
+    st->lang[0] = 0;
+    if (autod) return 0;
+    strncpy(st->lang, lang, sizeof(st->lang) - 1);
+    st->lang[sizeof(st->lang) - 1] = 0;
 #else
     (void)lang;
+#endif
+    return 0;
+}
+int tstt_state_set_task(tstt_state *st, const char *task) {
+    if (!st) return -1;
+#ifdef TSTT_WHISPER
+    if (!st->m || !st->m->whisper) return 0;
+    if (!task || !task[0] || strcmp(task, "transcribe") == 0) { st->translate = 0; return 0; }
+    if (strcmp(task, "translate") == 0 && whisper_can_translate(st->m->whisper)) { st->translate = 1; return 0; }
+    return -1;
+#else
+    (void)task;
 #endif
     return 0;
 }
@@ -765,6 +804,7 @@ int tstt_state_set_mode(tstt_state *st, const char *mode) {
 }
 int tstt_set_language(tstt_model *m, const char *lang) { return m ? tstt_state_set_language(m->def, lang) : -1; }
 int tstt_set_mode(tstt_model *m, const char *mode) { return m ? tstt_state_set_mode(m->def, mode) : -1; }
+int tstt_set_task(tstt_model *m, const char *task) { return m ? tstt_state_set_task(m->def, task) : -1; }
 void tstt_session_bytes(const tstt_model *m, size_t *arena, size_t *pos_cache, int *pos_cache_frames) {
     tstt_state_bytes(m ? m->def : NULL, arena, pos_cache, pos_cache_frames);
 }
@@ -825,7 +865,7 @@ static void silu_par(const tstt_model *m, tstt_state *st, float *x, int n) {
 
 /* conv0 (1->C, 3x3, stride 2, pad 1) + ReLU for one output time row t of the [t][f][c] activation (kernel table) */
 static void conv0_row(const tstt_model *m, const float *mel, int T, int t, float *o) {
-    m->k->conv0(mel, T, NMEL, t, m->C, m->c0_w, m->c0_b, o);
+    m->k->conv0(mel, T, NMEL, t, m->C, m->c0_w, m->c0_b, 1, o);
 }
 
 /* Conv2d(1->C,3x3,s2,p1)+ReLU, Conv2d(C->C,3x3,s2,p1)+ReLU, Linear(C*F2 -> d). mel [T][80] -> x [T2][d].
@@ -1162,7 +1202,7 @@ static void conv_module(const tstt_model *m, tstt_state *st, const layer_t *l, c
 static void ffn(const tstt_model *m, tstt_state *st, const lin_t *l1, const lin_t *l2, const float *h, int T, work_t *w,
                 float *x) {
     if (w->fuse) {
-        if (tstt_gemm_silu_quant(&st->ctx, &l1->w, l1->b, h, T, tstt_gemm_u8(&st->ctx, &l2->w), &st->ctx.qa, w->strip, FROWS))
+        if (tstt_gemm_act_quant(&st->ctx, m->k->silu, &l1->w, l1->b, h, T, tstt_gemm_u8(&st->ctx, &l2->w), &st->ctx.qa, w->strip, FROWS))
             st->err = 1;
         linear_add(st, l2, NULL, &st->ctx.qa, T, w->tmp, x);
         return;
@@ -1304,8 +1344,16 @@ static void *carve(uint8_t **p, size_t bytes) {
     return r;
 }
 
+typedef struct { int start, len; } chunk_span_t; /* a piece of long audio (tstt_transcribe_chunked) */
+
+#if defined(TSTT_COHERE) || defined(TSTT_WHISPER)
+#include "seq2seq.inc"
+#endif
 #ifdef TSTT_COHERE
 #include "cohere.inc"
+#endif
+#ifdef TSTT_WHISPER
+#include "whisper.inc"
 #endif
 
 typedef struct {
@@ -1383,6 +1431,9 @@ size_t tstt_state_arena_bytes(const tstt_model *m, int n_samples, int threads) {
 #ifdef TSTT_COHERE
     if (m->cohere) return cohere_arena_bytes(m, n_samples, threads < 1 ? 1 : threads);
 #endif
+#ifdef TSTT_WHISPER
+    if (m->whisper) return whisper_arena_bytes(m, n_samples, threads < 1 ? 1 : threads);
+#endif
     layout_t lo;
     return calc_layout(m, n_samples, threads < 1 ? 1 : threads, 0, 0, &lo) == 1 ? lo.total : 0;
 }
@@ -1396,6 +1447,9 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         if (!isfinite(audio[i])) return -1;
 #ifdef TSTT_COHERE
     if (m->cohere) return cohere_transcribe_state(m, st, audio, n_samples, out, out_cap);
+#endif
+#ifdef TSTT_WHISPER
+    if (m->whisper) return whisper_transcribe_state(m, st, audio, n_samples, out, out_cap);
 #endif
 #ifdef TSTT_PROFILE
     static int reg = 0; if (!reg) { atexit(prof_dump); reg = 1; }
@@ -1552,13 +1606,16 @@ int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out,
     if (m && m->cohere && n_samples > 35 * 16000)
         return tstt_transcribe_chunked(m, audio, n_samples, 30.0f, out, out_cap);
 #endif
+#ifdef TSTT_WHISPER
+    if (m && m->whisper && n_samples > whisper_window(m->whisper))
+        return tstt_transcribe_chunked(m, audio, n_samples, 0.f, out, out_cap);
+#endif
     return tstt_transcribe_state(m, m ? m->def : NULL, audio, n_samples, out, out_cap);
 }
 
 /* ------------------------------------------------------------------ core chunked transcription */
 /* Splits long audio at quietest 300 ms energy dips (O(1) scratch, zero audio copy, float32 only) and runs chunks
  * concurrently over the model's thread pool using one shared immutable model and per-worker tstt_state. */
-typedef struct { int start, len; } chunk_span_t;
 typedef struct {
     const tstt_model *m;
     const float *audio;
@@ -1586,20 +1643,54 @@ static float frame_energy(const float *x, int n) {
     return s / (float)n;
 }
 
+/* 1: join the transcripts of consecutive chunks without a space (Chinese, Japanese, ...); decided on the first one */
+static int no_space_join(const tstt_model *m, const tstt_state *st, const char *sample) {
+    (void)m; (void)st; (void)sample;
+#ifdef TSTT_COHERE
+    if (m->cohere) return cohere_no_space_join(st, sample);
+#endif
+#ifdef TSTT_WHISPER
+    if (m->whisper) return whisper_no_space_join(st, sample);
+#endif
+    return 0;
+}
+
+/* transcripts of consecutive chunks -> out (no terminating NUL); returns the length */
+static size_t join_texts(const tstt_model *m, const tstt_state *st, char *const *texts, int n, char *out, size_t out_cap) {
+    size_t pos = 0;
+    int sep_space = 1;
+    for (int i = 0; i < n; i++)
+        if (texts[i][0]) { sep_space = !no_space_join(m, st, texts[i]); break; }
+    for (int i = 0; i < n; i++) {
+        if (!texts[i][0]) continue;
+        if (sep_space && pos > 0 && pos + 1 < out_cap) out[pos++] = ' ';
+        const size_t len = strlen(texts[i]);
+        const size_t take = out_cap > pos + 1 ? (len < out_cap - pos - 1 ? len : out_cap - pos - 1) : 0;
+        if (take) memcpy(out + pos, texts[i], take);
+        pos += take;
+    }
+    return pos;
+}
+
 int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap) {
     if (out && out_cap) out[0] = 0;
     if (!m || !m->def || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) || (!out && out_cap))
         return -1;
     if (max_chunk_s <= 0.f) {
-#ifdef TSTT_COHERE
-        max_chunk_s = m->cohere ? 30.0f : 20.0f;
-#else
         max_chunk_s = 20.0f;
+#ifdef TSTT_COHERE
+        if (m->cohere) max_chunk_s = 30.0f;
+#endif
+#ifdef TSTT_WHISPER
+        if (m->whisper) max_chunk_s = 30.0f;
 #endif
     }
     if (max_chunk_s < 2.0f) max_chunk_s = 2.0f;
 #ifdef TSTT_COHERE
     if (m->cohere && max_chunk_s > (float)COHERE_MAX_CLIP_S) max_chunk_s = (float)COHERE_MAX_CLIP_S;
+#endif
+#ifdef TSTT_WHISPER
+    if (m->whisper && max_chunk_s > whisper_window(m->whisper) / 16000.f) max_chunk_s = whisper_window(m->whisper) / 16000.f;
 #endif
     const int CF = 320; /* 20 ms at 16 kHz */
     const int max_f = (int)(max_chunk_s * (16000.f / CF));
@@ -1646,6 +1737,15 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
     size_t pos = 0;
     int err = 0;
     tstt_state *def = m->def;
+#ifdef TSTT_WHISPER
+    if (m->whisper) { /* encoded one after the other on all threads, decoded together (whisper.inc) */
+        char **texts = (char **)calloc((size_t)n_sp, sizeof(char *));
+        err = !texts || whisper_transcribe_spans(m, def, audio, spans, n_sp, texts);
+        if (!err) pos = join_texts(m, def, texts, n_sp, out, out_cap);
+        for (int i = 0; texts && i < n_sp; i++) free(texts[i]);
+        free(texts);
+    } else
+#endif
     if (def->nthreads <= 1 || n_sp <= 1) {
         /* Serial path (1 thread / MCU): reuses def->arena with zero extra states or text buffers. */
         int sep_space = -1; /* -1 = undecided until first non-empty chunk (matches parallel path!) */
@@ -1658,11 +1758,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
             if (r < 0) err = 1;
             else if (r == 0) pos = prev_pos;
             else {
-#ifdef TSTT_COHERE
-                if (sep_space < 0) sep_space = m->cohere ? !cohere_no_space_join(def, out + pos) : 1;
-#else
-                if (sep_space < 0) sep_space = 1;
-#endif
+                if (sep_space < 0) sep_space = !no_space_join(m, def, out + pos);
                 pos += (size_t)r;
             }
         }
@@ -1680,7 +1776,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
             states[i] = tstt_state_new(m);
             if (!states[i]) { err = 1; break; }
 #ifdef TSTT_COHERE
-            memcpy(states[i]->cohere_lang, def->cohere_lang, sizeof def->cohere_lang);
+            memcpy(states[i]->lang, def->lang, sizeof def->lang);
             states[i]->cohere_clean = def->cohere_clean;
 #endif
         }
@@ -1693,29 +1789,16 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
         def->ctx.pool = pool;
         def->nthreads = saved_nt;
         for (int i = 1; i < saved_nt; i++) tstt_state_free(states[i]);
-        if (!err) {
-            int sep_space = 1;
-#ifdef TSTT_COHERE
-            if (m->cohere) {
-                for (int i = 0; i < n_sp; i++)
-                    if (texts[i][0]) { sep_space = !cohere_no_space_join(def, texts[i]); break; }
-            }
-#endif
-            for (int i = 0; i < n_sp; i++) {
-                if (!texts[i][0]) continue;
-                if (sep_space && pos > 0 && pos + 1 < out_cap) out[pos++] = ' ';
-                const size_t len = strlen(texts[i]);
-                const size_t take = out_cap > pos + 1 ? (len < out_cap - pos - 1 ? len : out_cap - pos - 1) : 0;
-                if (take) memcpy(out + pos, texts[i], take);
-                pos += take;
-            }
-        }
+        if (!err) pos = join_texts(m, def, texts, n_sp, out, out_cap);
         for (int i = 0; i < n_sp; i++) free(texts[i]);
         free(texts);
     }
     free(spans);
 #ifdef TSTT_COHERE
     if (m->cohere && pos > 0) pos = utf8_safe_trim_end(out, pos);
+#endif
+#ifdef TSTT_WHISPER
+    if (m->whisper && pos > 0) pos = utf8_safe_trim_end(out, pos);
 #endif
     if (out_cap) out[pos < out_cap ? pos : out_cap - 1] = 0;
     return err ? -1 : (int)pos;

@@ -13,8 +13,6 @@
 #define COHERE_ATTN_QB   32
 #define COHERE_NPROMPT   6
 
-static inline size_t cohere_al64(size_t n) { return (n + 63) & ~(size_t)63; }
-
 typedef struct {
     char code[4];
     uint32_t tok_id;
@@ -81,7 +79,7 @@ static int cohere_find_lang(const cohere_model_t *c, const char *lang) {
 
 /* A "mark" piece is all punctuation (after an optional leading U+2581) and holds a clause or sentence mark,
  * e.g. "," "▁." "?\"" "..." "。". Used by the style guard in the decoder. */
-static int cohere_is_mark_piece(const char *p) {
+static TSTT_COLD int cohere_is_mark_piece(const char *p) {
     static const char *const wide[] = {"\xe3\x80\x82", "\xe3\x80\x81", "\xef\xbc\x8c", "\xef\xbc\x9f",
                                        "\xef\xbc\x81", "\xd8\x8c", "\xd8\x9f"}; /* 。、，？！،؟ */
     const int n_wide = (int)(sizeof wide / sizeof wide[0]);
@@ -105,7 +103,7 @@ static int cohere_is_mark_piece(const char *p) {
     return has;
 }
 
-static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
+static TSTT_COLD int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
     const tdir_t *cfgt = find(m, "cohere.cfg");
     if (!cfgt || cfgt->dtype != DT_BYTES || cfgt->ndim != 1 || cfgt->nbytes < 140) {
         fail(m, "missing or truncated cohere.cfg");
@@ -171,17 +169,8 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
     /* Frontend & subsampling */
     m->window = F32(m, "fe.window", (uint64_t)c->win, 0);
     m->fb = F32(m, "fe.fb", (uint64_t)c->n_mel * (NFFT / 2 + 1), 0);
-    m->c0_w = F32(m, "sub.conv0.w", 9ull * c->C, 0);
-    m->c0_b = F32(m, "sub.conv0.b", (uint64_t)c->C, 0);
-    for (int i = 0; i < 2; i++) {
-        char a[32], b[32], dnm[32];
-        nm_put(nm_u32(nm_put(a, a + sizeof a, "sub.dw"), a + sizeof a, (unsigned)(i + 2)), a + sizeof a, ".w");
-        nm_put(nm_u32(nm_put(b, b + sizeof b, "sub.dw"), b + sizeof b, (unsigned)(i + 2)), b + sizeof b, ".b");
-        nm_u32(nm_put(dnm, dnm + sizeof dnm, "sub.pw"), dnm + sizeof dnm, (unsigned)(i + 2));
-        m->dw_w[i] = F32(m, a, 9ull * c->C, 0);
-        m->dw_b[i] = F32(m, b, (uint64_t)c->C, 0);
-        m->pw[i] = LIN(m, dnm, c->C, c->C);
-    }
+    load_conv0(m);
+    load_dw_sub(m);
     m->sub_out = LIN(m, "sub.out", c->d_enc, (c->n_mel / 8) * c->C);
 
     /* Encoder layers */
@@ -259,18 +248,8 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
     }
     c->tok_meta = (const uint16_t *)(m->base + tm->offset);
 
-    const tdir_t *vt = find(m, "vocab");
-    if (!vt || vt->dtype != DT_BYTES || vt->ndim != 1) { fail(m, "missing vocab"); return -1; }
+    load_vocab(m);
     if (m->err) return -1;
-    m->vocab = (const char **)own(m, sizeof(char *) * (size_t)c->V);
-    if (!m->vocab) return -1;
-    const char *s = (const char *)(m->base + vt->offset), *end = s + vt->nbytes;
-    for (int i = 0; i < c->V; i++) {
-        const char *z = (const char *)memchr(s, 0, (size_t)(end - s));
-        if (!z) { fail(m, "vocab has fewer than %d pieces", c->V); return -1; }
-        m->vocab[i] = s;
-        s = z + 1;
-    }
     for (int i = 0; i < c->V && c->n_marks < COHERE_MAX_MARKS; i++)
         if (c->tok_meta[i] == 0 && cohere_is_mark_piece(m->vocab[i])) c->marks[c->n_marks++] = i;
 
@@ -280,17 +259,10 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
 
 #ifndef TSTT_NO_STDIO
     char wdesc[160];
-    if (m->n_q4)
-        snprintf(wdesc, sizeof wdesc, "int4 (%d matrices%s)%s", m->n_q4,
-                 (flags & TSTT_FLAG_Q4_GROUPED) ? ", grouped" : " -> int8 at load", m->n_i8 ? " + int8" : "");
-    else if (m->n_f16)
-        snprintf(wdesc, sizeof wdesc, "f16 (%d matrices%s)%s", m->n_f16,
-                 m->k->gemm_f16 && !(flags & TSTT_FLAG_DEQUANT) ? ", f16 GEMM" : " -> f32 at load", m->n_i8 ? " + int8" : "");
-    else snprintf(wdesc, sizeof wdesc, "%s", m->n_i8 ? "int8 per-channel" : "f32");
-    if (m->n_file_wsum) snprintf(wdesc + strlen(wdesc), sizeof wdesc - strlen(wdesc), " (row sums: %d)", m->n_file_wsum);
-    snprintf(m->info, sizeof m->info, "cohere_asr_v2 enc=%dx%d(H=%d,ff=%d) dec=%dx%d(H=%d/%d,ff=%d) V=%d weights=%s kernels=%s%s",
+    weights_desc(m, flags, wdesc, sizeof wdesc);
+    snprintf(m->info, sizeof m->info, "cohere_asr_v2 enc=%dx%d(H=%d,ff=%d) dec=%dx%d(H=%d/%d,ff=%d) V=%d weights=%s kernels=%s",
              c->L_enc, c->d_enc, c->H_enc, c->dff_enc, c->L_dec, c->d_dec, c->H_dec, c->H_kv_dec, c->dff_dec,
-             c->V, wdesc, m->k->name, tstt_gemm_backend());
+             c->V, wdesc, m->k->name);
 #endif
 #ifdef TSTT_PROFILE
     static int cprof_reg = 0;
@@ -345,52 +317,7 @@ static void rope_build_table(int T, int dk, float theta, float *cos_tab, float *
     }
 }
 
-/* Embed lookup for one row of tied d_emb (supports f32, f16, per-channel int8, grouped int8). */
-static void cohere_embed_row(const mat_t *E, int id, float *out) {
-    const int K = E->K;
-    if (E->f) {
-        memcpy(out, E->f + (size_t)id * K, sizeof(float) * (size_t)K);
-    } else if (E->h) {
-        const uint16_t *h = E->h + (size_t)id * K;
-        for (int k = 0; k < K; k++) out[k] = f16_to_f32(h[k]);
-    } else if (E->G == K) {
-        const int8_t *q = E->q + (size_t)id * K;
-        const float sc = E->s[id];
-        for (int k = 0; k < K; k++) out[k] = (float)q[k] * sc;
-    } else {
-        const int G = E->G, NG = K / G;
-        const int8_t *q = E->q + (size_t)id * K;
-        const float *sc = E->s + (size_t)id * NG;
-        for (int g = 0; g < NG; g++) {
-            const float s = sc[g];
-            const int8_t *qg = q + (size_t)g * G;
-            float *og = out + (size_t)g * G;
-            for (int j = 0; j < G; j++) og[j] = (float)qg[j] * s;
-        }
-    }
-}
-
-/* Plain-C conv0 (1 -> C, 3x3, stride 2, pad 1, NO ReLU) followed by SiLU via kernel table. */
-static void cohere_conv0_row(const float *mel, int T, int F0, int t, int C, const float *w, const float *b, float *o) {
-    const int F1 = (F0 - 1) / 2 + 1;
-    for (int f = 0; f < F1; f++) {
-        float *of = o + (size_t)f * C;
-        memcpy(of, b, sizeof(float) * (size_t)C);
-        for (int kh = 0; kh < 3; kh++) {
-            const int ti = 2 * t + kh - 1;
-            if (ti < 0 || ti >= T) continue;
-            const float *mt = mel + (size_t)ti * F0;
-            for (int kw = 0; kw < 3; kw++) {
-                const int fi = 2 * f + kw - 1;
-                if (fi < 0 || fi >= F0) continue;
-                const float x = mt[fi];
-                const float *wk = w + (size_t)(kh * 3 + kw) * C;
-                for (int c = 0; c < C; c++) of[c] = TSTT_FMAF(wk[c], x, of[c]);
-            }
-        }
-    }
-}
-
+/* conv0 (without ReLU), then SiLU */
 typedef struct { const tstt_model *m; const float *mel; int T, F0, t0; float *out; } cohere_c0job_t;
 static void cohere_c0_rows(void *a, int i0, int i1) {
     const cohere_c0job_t *j = (const cohere_c0job_t *)a;
@@ -398,7 +325,7 @@ static void cohere_c0_rows(void *a, int i0, int i1) {
     const int F1 = (j->F0 - 1) / 2 + 1, C = m->C;
     for (int r = i0; r < i1; r++) {
         float *o = j->out + (size_t)r * F1 * C;
-        cohere_conv0_row(j->mel, j->T, j->F0, j->t0 + r, C, m->c0_w, m->c0_b, o);
+        m->k->conv0(j->mel, j->T, j->F0, j->t0 + r, C, m->c0_w, m->c0_b, 0, o);
         m->k->silu(o, F1 * C);
     }
 }
@@ -642,80 +569,6 @@ static void dec_attn_head(void *a, int hd, int th) {
     }
 }
 
-/* ------------------------------------------------------------------ UTF-8 safe token decoding */
-static void utf8_emit_byte(char *out, size_t cap, size_t *n, unsigned char b) {
-    if (*n + 1 < cap) out[(*n)++] = (char)b;
-}
-static void utf8_emit_replacement(char *out, size_t cap, size_t *n) {
-    if (*n + 3 < cap) {
-        out[(*n)++] = (char)0xEF;
-        out[(*n)++] = (char)0xBF;
-        out[(*n)++] = (char)0xBD;
-    }
-}
-
-/* Flush accumulated byte-fallback bytes with strict UTF-8 validation (invalid runs -> U+FFFD).
- * When keep_tail != 0 (buffer full mid-run), stops before an incomplete trailing UTF-8 sequence and returns the
- * number of bytes consumed so the caller can carry the 1..3 tail bytes into the next flush without splitting a char. */
-static size_t flush_byte_buf(const uint8_t *buf, size_t len, int keep_tail, char *out, size_t cap, size_t *n) {
-    size_t i = 0;
-    while (i < len) {
-        const uint8_t b0 = buf[i];
-        if (b0 < 0x80) {
-            utf8_emit_byte(out, cap, n, b0);
-            i += 1;
-        } else if ((b0 & 0xE0) == 0xC0) {
-            if (keep_tail && i + 1 >= len) break;
-            if (i + 1 < len && (buf[i + 1] & 0xC0) == 0x80 && b0 >= 0xC2) {
-                if (*n + 2 < cap) { out[(*n)++] = (char)b0; out[(*n)++] = (char)buf[i + 1]; }
-                i += 2;
-            } else { utf8_emit_replacement(out, cap, n); i += 1; }
-        } else if ((b0 & 0xF0) == 0xE0) {
-            if (keep_tail && i + 2 >= len) break;
-            if (i + 2 < len && (buf[i + 1] & 0xC0) == 0x80 && (buf[i + 2] & 0xC0) == 0x80) {
-                const uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(buf[i + 1] & 0x3F) << 6) | (buf[i + 2] & 0x3F);
-                if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
-                    if (*n + 3 < cap) { out[(*n)++] = (char)b0; out[(*n)++] = (char)buf[i + 1]; out[(*n)++] = (char)buf[i + 2]; }
-                    i += 3;
-                } else { utf8_emit_replacement(out, cap, n); i += 1; }
-            } else { utf8_emit_replacement(out, cap, n); i += 1; }
-        } else if ((b0 & 0xF8) == 0xF0) {
-            if (keep_tail && i + 3 >= len) break;
-            if (i + 3 < len && (buf[i + 1] & 0xC0) == 0x80 && (buf[i + 2] & 0xC0) == 0x80 && (buf[i + 3] & 0xC0) == 0x80) {
-                const uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(buf[i + 1] & 0x3F) << 12) |
-                                    ((uint32_t)(buf[i + 2] & 0x3F) << 6) | (buf[i + 3] & 0x3F);
-                if (cp >= 0x10000 && cp <= 0x10FFFF) {
-                    if (*n + 4 < cap) {
-                        out[(*n)++] = (char)b0; out[(*n)++] = (char)buf[i + 1];
-                        out[(*n)++] = (char)buf[i + 2]; out[(*n)++] = (char)buf[i + 3];
-                    }
-                    i += 4;
-                } else { utf8_emit_replacement(out, cap, n); i += 1; }
-            } else { utf8_emit_replacement(out, cap, n); i += 1; }
-        } else {
-            utf8_emit_replacement(out, cap, n);
-            i += 1;
-        }
-    }
-    return i;
-}
-
-/* Back up length n so out[0..n-1] never ends mid-UTF-8 codepoint. */
-static size_t utf8_safe_trim_end(const char *out, size_t n) {
-    if (n == 0) return 0;
-    size_t i = n;
-    while (i > 0 && ((unsigned char)out[i - 1] & 0xC0) == 0x80) i--;
-    if (i == 0) return 0;
-    const unsigned char lead = (unsigned char)out[i - 1];
-    size_t need = 1;
-    if (lead < 0x80) need = 1;
-    else if ((lead & 0xE0) == 0xC0) need = 2;
-    else if ((lead & 0xF0) == 0xE0) need = 3;
-    else if ((lead & 0xF8) == 0xF0) need = 4;
-    else return i - 1;
-    return (n - (i - 1) == need) ? n : (i - 1);
-}
-
 static size_t cohere_decode_tokens(const tstt_model *m, const int *toks, int n_toks, char *out, size_t out_cap) {
     const cohere_model_t *c = m->cohere;
     uint8_t bbuf[256];
@@ -758,37 +611,10 @@ static size_t cohere_decode_tokens(const tstt_model *m, const int *toks, int n_t
     return n;
 }
 
-/* CJK script check for auto-language chunk joining (matches processing_cohere_asr_v2.py). */
-static int cohere_is_cjk_text(const char *s) {
-    int cjk = 0, total = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
-        uint32_t cp = 0;
-        if (*p < 0x80) {
-            cp = *p++;
-            if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) total++;
-            continue;
-        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
-            cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); p += 2;
-        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
-            cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3;
-        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
-            cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
-                 ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F); p += 4;
-        } else { p++; continue; }
-        int is_cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
-                     (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
-                     (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF66 && cp <= 0xFF9F) ||
-                     (cp >= 0x20000 && cp <= 0x2CEAF);
-        if (is_cjk) { cjk++; total++; }
-        else if (cp >= 0x00C0) total++;
-    }
-    return total > 0 && 2 * cjk > total;
-}
-
 static int cohere_no_space_join(const tstt_state *st, const char *joined_sample) {
-    if (st->cohere_lang[0])
-        return strcmp(st->cohere_lang, "ja") == 0 || strcmp(st->cohere_lang, "zh") == 0;
-    return cohere_is_cjk_text(joined_sample);
+    if (st->lang[0])
+        return strcmp(st->lang, "ja") == 0 || strcmp(st->lang, "zh") == 0;
+    return is_cjk_text(joined_sample);
 }
 
 /* ------------------------------------------------------------------ overlaid arena layout & forward pass
@@ -832,7 +658,7 @@ static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, cohere_
     lo->Tm = Tm; lo->T = T; lo->Tp = Tp; lo->max_len = max_len; lo->NT = NT;
     const size_t F = sizeof(float);
     uint64_t regP = 0, regX = 0, regA = 0, regB = 0, regC = 0, regD = 0;
-#define ADD(acc, field, bytes) do { lo->field = (size_t)(bytes); (acc) += cohere_al64(lo->field); } while (0)
+#define ADD(acc, field, bytes) do { lo->field = (size_t)(bytes); (acc) += al64(lo->field); } while (0)
     ADD(regP, cross_k, (uint64_t)c->L_dec * Hd * T * dkd * F);
     ADD(regP, cross_v, (uint64_t)c->L_dec * Hd * T * dkd * F);
 
@@ -1056,7 +882,7 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
     int *gen_toks = (int *)carve(&ap, lo.gen_toks);
 #undef CV
 
-    const int lang_tok = st->cohere_lang[0] ? cohere_find_lang(c, st->cohere_lang) : c->unklang_id;
+    const int lang_tok = st->lang[0] ? cohere_find_lang(c, st->lang) : c->unklang_id;
     const int mode_tok = st->cohere_clean ? c->clean_id : c->verb_id;
     const int prompt[COHERE_NPROMPT] = {c->start_id, c->ctx_id, c->bos_id, c->pnc_id, mode_tok,
                                         lang_tok >= 0 ? lang_tok : c->unklang_id};
@@ -1070,7 +896,7 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
     const size_t skv_layer_stride = (size_t)Hkv * lo.max_len * dkd;
 
     /* 5a. Batched prompt prefill (M = 6, bit-identical to 6 M=1 steps; last layer computes only row 5 after KV write) */
-    for (int p = 0; p < COHERE_NPROMPT; p++) cohere_embed_row(&c->d_emb, prompt[p], dx + (size_t)p * dd);
+    for (int p = 0; p < COHERE_NPROMPT; p++) embed_row(&c->d_emb, prompt[p], dx + (size_t)p * dd);
     for (int li = 0; li < c->L_dec && !st->err; li++) {
         const cohere_dec_layer_t *dl = &c->dec[li];
         const int last_l = (li == c->L_dec - 1);
@@ -1184,7 +1010,7 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
 
     /* 5b. Autoregressive M=1 decode loop (positions 6..total_steps-1) */
     for (int pos = COHERE_NPROMPT; pos < total_steps && cur_tok != c->eos_id && !st->err; pos++) {
-        cohere_embed_row(&c->d_emb, cur_tok, dx);
+        embed_row(&c->d_emb, cur_tok, dx);
         const float *cs = d_cos + (size_t)pos * half_d;
         const float *sn = d_sin + (size_t)pos * half_d;
 

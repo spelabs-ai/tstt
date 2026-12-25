@@ -4,12 +4,13 @@
  *   path), tstt_kernels_dotprod (ARMv8.2 sdot) and tstt_kernels_fp16 (sdot + FP16 vector arithmetic: the f16 GEMM).
  *   The rest of the library is built for plain ARMv8.0, so one binary runs on a Cortex-A53/A72 (Raspberry Pi 3/4)
  *   and uses sdot / f16 FMA where the CPU has them. Without FP16 arithmetic, f16 weights are widened to f32 at load.
- * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_vnni (AVX2+FMA+AVX-VNNI), tstt_kernels_avx2 (AVX2+FMA) and
- *   tstt_kernels_base (baseline x86-64, scalar code that the compiler may auto-vectorize with SSE2).
+ * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_avx512 (AVX-512+VNNI), tstt_kernels_vnni (AVX2+FMA+AVX-VNNI), tstt_kernels_avx2
+ *   (AVX2+FMA) and tstt_kernels_base (baseline x86-64: SSE2). The first two are the AVX2 table with other GEMMs.
  * Otherwise: the single table tstt_kernels_default, built with whatever flags the compiler was given.
  *
- * TSTT_ACCELERATE (Apple, optional): f32 GEMMs go through Accelerate's cblas_sgemm (AMX / SME), int8 stays on the
- * kernel table. Off by default so the default build has no dependency at all. */
+ * TSTT_ACCELERATE (Apple): the attention of the Whisper encoder goes through Accelerate's cblas_sgemm (AMX / SME). Every
+ * other GEMM stays on the kernel table: cblas_sgemm sums in another order than gemm_f32, so f32 weight GEMMs through it
+ * changed transcripts (Cohere: commas on 1 of 20 clips) and made int8 models no faster. */
 #include <stdlib.h>
 #include <string.h>
 #include "internal.h"
@@ -18,6 +19,8 @@
 #ifdef TSTT_ACCELERATE
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include <pthread.h>
+#include <stdint.h>
 #endif
 
 #if defined(TSTT_DISPATCH_ARM64)
@@ -57,7 +60,7 @@ const tstt_kernels *tstt_pick_kernels(int flags) {
 }
 
 #elif defined(TSTT_DISPATCH_X86)
-extern const tstt_kernels tstt_kernels_base, tstt_kernels_avx2, tstt_kernels_vnni;
+extern const tstt_kernels tstt_kernels_base, tstt_kernels_avx2, tstt_kernels_vnni, tstt_kernels_avx512;
 #include <cpuid.h>
 /* CPUID + XGETBV directly instead of __builtin_cpu_supports, which needs the compiler runtime's CPU model data: in
  * a static zig/musl build (the release binaries) it reports no AVX2 at all and the baseline table (~20x slower) ran. */
@@ -77,10 +80,21 @@ static int cpu_has_avxvnni(void) { /* AVX-VNNI (VEX-encoded vpdpbusd): CPUID.(EA
     if (!cpu_has_avx2() || !__get_cpuid_count(7, 1, &a, &b, &c, &d)) return 0;
     return (a >> 4) & 1;
 }
-static const tstt_kernels *const all_tables[] = {&tstt_kernels_base, &tstt_kernels_avx2, &tstt_kernels_vnni};
-static int supported(int i) { return i == 0 || (i == 1 && cpu_has_avx2()) || (i == 2 && cpu_has_avxvnni()); }
+static int cpu_has_avx512vnni(void) { /* AVX-512 F/DQ/BW/VL + AVX512-VNNI + OS ZMM state */
+    unsigned a = 0, b = 0, c = 0, d = 0, lo = 0, hi = 0;
+    if (!cpu_has_avx2()) return 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    (void)hi;
+    if ((lo & 0xe6u) != 0xe6u) return 0; /* XMM, YMM, opmask, ZMM_Hi256, Hi16_ZMM */
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+    const unsigned need_b = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31); /* F, DQ, BW, VL */
+    return (b & need_b) == need_b && ((c >> 11) & 1); /* AVX512_VNNI */
+}
+static const tstt_kernels *const all_tables[] = {&tstt_kernels_base, &tstt_kernels_avx2, &tstt_kernels_vnni, &tstt_kernels_avx512};
+static int supported(int i) { return i == 0 || (i == 1 && cpu_has_avx2()) || (i == 2 && cpu_has_avxvnni()) || (i == 3 && cpu_has_avx512vnni()); }
 const tstt_kernels *tstt_pick_kernels(int flags) {
     if (flags & TSTT_FLAG_BASELINE_KERNELS) return &tstt_kernels_base;
+    if (!(flags & TSTT_FLAG_NO_VNNI) && cpu_has_avx512vnni()) return &tstt_kernels_avx512;
     if (!(flags & TSTT_FLAG_NO_VNNI) && cpu_has_avxvnni()) return &tstt_kernels_vnni;
     return cpu_has_avx2() ? &tstt_kernels_avx2 : &tstt_kernels_base;
 }
@@ -99,13 +113,64 @@ int tstt_kernel_tables(const tstt_kernels **out, int cap) {
     return n;
 }
 
-const char *tstt_gemm_backend(void) {
 #ifdef TSTT_ACCELERATE
-    return " f32-gemm=accelerate";
-#else
-    return "";
-#endif
+static void attend_blas(const tstt_kernels *k, const float *K, int ldk, const float *V, int ldv, int dk, int T, const float *q, int ldq, int M,
+                        float *att, int lda, const float *zero, float *S) {
+    const int ld = (T + 15) & ~15;
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, T, dk, 1.f, q, ldq, K, ldk, 0.f, S, ld);
+    for (int i = 0; i < M; i++) k->softmax_add(S + (size_t)i * ld, zero, S + (size_t)i * ld, T);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, dk, T, 1.f, S, ld, V, ldv, 0.f, att, lda);
 }
+const tstt_attend_fn tstt_attend_blas = attend_blas;
+
+/* attend_blas gives the bits of gemm_packed only because Accelerate sums each output in ascending order with fused multiply-adds,
+ * which Apple does not promise. So check it once per kernel table on Whisper's shape (dk 64, 1500 keys, 4 to 48 rows) and keep the
+ * packed kernel if any bit differs: the same transcripts on every Mac, at the speed of the default build where it fails. */
+static int attend_same(const tstt_kernels *k) {
+    enum { T = 1500, LD = 1504, DK = 64 };
+    static const int Ms[] = {4, 13, 48};
+    float *q = malloc(sizeof(float) * 48 * DK), *K = malloc(sizeof(float) * DK * LD), *V = malloc(sizeof(float) * T * DK);
+    float *pk = calloc((size_t)DK * LD, sizeof(float)), *pv = malloc(sizeof(float) * DK * T), *zero = calloc(T, sizeof(float));
+    float *S = malloc(sizeof(float) * 48 * LD), *a = malloc(sizeof(float) * 48 * DK), *b = malloc(sizeof(float) * 48 * DK);
+    int same = q && K && V && pk && pv && zero && S && a && b;
+    uint32_t r = 12345;
+#define RND(s) ((r = r * 1664525u + 1013904223u), (float)(int32_t)(r >> 8 & 0xffff) * ((s) / 32768.f) - (s))
+    if (same) {
+        for (int j = 0; j < 48 * DK; j++) q[j] = RND(1.f);
+        for (int j = 0; j < DK * LD; j++) K[j] = RND(3.f);
+        for (int j = 0; j < T * DK; j++) V[j] = RND(5.f);
+        for (int t = 0; t < T; t++)
+            for (int c = 0; c < DK; c++) pk[t / 16 * 16 * DK + 16 * c + t % 16] = K[c * LD + t], pv[c / 16 * 16 * T + 16 * t + c % 16] = V[t * DK + c];
+    }
+#undef RND
+    for (int i = 0; same && i < 3; i++) {
+        const int M = Ms[i];
+        attend_blas(k, K, LD, V, DK, DK, T, q, DK, M, a, DK, zero, S);
+        k->gemm_packed(pk, DK, LD, q, DK, M, S, LD);
+        for (int m = 0; m < M; m++) k->softmax_add(S + m * LD, zero, S + m * LD, T);
+        k->gemm_packed(pv, T, DK, S, LD, M, b, DK);
+        same = !memcmp(a, b, sizeof(float) * M * DK);
+    }
+    free(q); free(K); free(V); free(pk); free(pv); free(zero); free(S); free(a); free(b);
+    return same;
+}
+tstt_attend_fn tstt_attend_pick(const tstt_kernels *k) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static const tstt_kernels *seen[8];
+    static int ok[8], n;
+    if (!k->gemm_packed || !k->softmax_add) return NULL;
+    pthread_mutex_lock(&mu);
+    int i = 0;
+    while (i < n && seen[i] != k) i++;
+    if (i == n && n < 8) seen[n] = k, ok[n] = attend_same(k), n++;
+    const int use = i < n && ok[i];
+    pthread_mutex_unlock(&mu);
+    return use ? attend_blas : NULL;
+}
+#else
+const tstt_attend_fn tstt_attend_blas = NULL;
+tstt_attend_fn tstt_attend_pick(const tstt_kernels *k) { (void)k; return NULL; }
+#endif
 
 int tstt_qbuf_reserve(qbuf_t *qb, int M, int K) {
     const size_t need = (size_t)M * K;
@@ -185,17 +250,7 @@ static void gemm_block(const gjob_t *j, int m0, int m1, int n0, int n1) {
     if (j->qb && j->W->h) j->k->gemm_f16(j->W, j->bias, j->qb->xh + (size_t)m0 * K, M, Y, n0, n1);
     else if (j->u8) j->k->gemm_q8u(j->W, j->bias, (const uint8_t *)j->qb->xq + (size_t)m0 * K, j->qb->xs + m0, M, Y, n0, n1);
     else if (j->qb) j->k->gemm_q8(j->W, j->bias, j->qb->xq + (size_t)m0 * K, j->qb->xs + m0, M, Y, n0, n1);
-    else {
-#ifdef TSTT_ACCELERATE
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, M, n1 - n0, K, 1.f, j->X + (size_t)m0 * K, K,
-                    j->W->f + (size_t)n0 * K, K, 0.f, Y + n0, N);
-        if (j->bias)
-            for (int m = 0; m < M; m++)
-                for (int n = n0; n < n1; n++) Y[(size_t)m * N + n] += j->bias[n];
-#else
-        j->k->gemm_f32(j->W, j->bias, j->X + (size_t)m0 * K, M, Y, n0, n1);
-#endif
-    }
+    else j->k->gemm_f32(j->W, j->bias, j->X + (size_t)m0 * K, M, Y, n0, n1);
     if (j->acc) /* x + y per element, as the kernel table's add */
         for (int m = m0; m < m1; m++) {
             float *a = j->acc + (size_t)m * N;
@@ -260,10 +315,8 @@ static int gemm_tasks(const tstt_ctx *c, gjob_t *j) {
     const int N = j->W->N, K = j->W->K, M = j->M, size = tstt_pool_size(c->pool), nblk = (N + 15) / 16;
     const int64_t macs = (int64_t)M * N * K;
     j->cols = N, j->rows = M, j->nct = 1;
-#ifdef TSTT_ACCELERATE
-    if (j->W->f) return 1; /* f32 on AMX: one call is faster than column blocks on several threads (measured) */
-#endif
-    if (size < 2 || macs < 2 * (int64_t)PAR_MIN_MACS || (M <= 2 && macs < PAR_MIN_GEMV)) return 1;
+    const int64_t gmin = c->gemv_min > 0 ? (int64_t)c->gemv_min : (int64_t)PAR_MIN_GEMV;
+    if (size < 2 || macs < 2 * (int64_t)PAR_MIN_MACS || (M <= 2 && macs < gmin)) return 1;
     int per = (nblk + 4 * size - 1) / (4 * size); /* 16-column blocks per task: ~4 tasks per thread ... */
     const int64_t mk16 = (int64_t)M * 16 * K;
     const int minb = mk16 > 0 ? (int)(PAR_MIN_MACS / mk16) + 1 : 1; /* ... but none too small */
@@ -337,27 +390,37 @@ int tstt_gemm_multi(tstt_ctx *c, int n, const mat_t *const *W, const float *cons
     return 0;
 }
 
-/* silu(X W^T + b), quantized per row into `out` (u8: as x + 128) for the next GEMM, in strips of `rows` rows: each strip
+int tstt_gemm_multi_q(tstt_ctx *c, int n, const mat_t *const *W, const float *const *bias, const qbuf_t *const *xq, int M, float *const *Y) {
+    if (M <= 0 || n <= 0) return 0;
+    gjob_t j[MAXJ];
+    for (int i = 0; i < n; i++) {
+        j[i] = (gjob_t){c->k, W[i], bias[i], NULL, xq[i], M, W[i]->N, M, 1, Y[i], tstt_gemm_u8(c, W[i]), NULL};
+    }
+    gemm_run(c, j, n);
+    return 0;
+}
+
+/* act(X W^T + b) (SiLU or GELU of the kernel table), quantized per row into `out` (u8: as x + 128) for the next GEMM, in strips of `rows` rows: each strip
  * is computed, activated and quantized while it is in cache (strip[thread]: rows x N floats), so the T x N hidden
  * activation is never written out. Every element is computed as tstt_gemm + silu + quantize_rows would (outputs do not
  * depend on the row tiling), so the result is the same. W must be int8 (tstt_gemm_q8). */
-typedef struct { const tstt_kernels *k; const mat_t *W; const float *bias; const qbuf_t *in; int u8in, M, rows; qbuf_t *out; int u8out; float *const *strip; } fjob_t;
+typedef struct { const tstt_kernels *k; void (*act)(float *, int); const mat_t *W; const float *bias; const qbuf_t *in; int u8in, M, rows; qbuf_t *out; int u8out; float *const *strip; } fjob_t;
 static void ffn_task(void *a, int t, int th) {
     const fjob_t *f = (const fjob_t *)a;
     const int m0 = t * f->rows, n = f->M - m0 < f->rows ? f->M - m0 : f->rows, K = f->W->K, N = f->W->N;
     float *y = f->strip[th];
     if (f->u8in) f->k->gemm_q8u(f->W, f->bias, (const uint8_t *)f->in->xq + (size_t)m0 * K, f->in->xs + m0, n, y, 0, N);
     else f->k->gemm_q8(f->W, f->bias, f->in->xq + (size_t)m0 * K, f->in->xs + m0, n, y, 0, N);
-    f->k->silu(y, n * N);
+    f->act(y, n * N);
     (f->u8out ? f->k->quantize_rows_u8 : f->k->quantize_rows)(y, n, N, f->out->xq + (size_t)m0 * N, f->out->xs + m0);
 }
-int tstt_gemm_silu_quant(tstt_ctx *c, const mat_t *W, const float *bias, const float *X, int M, int u8out, qbuf_t *out,
-                         float *const *strip, int rows) {
+int tstt_gemm_act_quant(tstt_ctx *c, void (*act)(float *, int), const mat_t *W, const float *bias, const float *X, int M,
+                        int u8out, qbuf_t *out, float *const *strip, int rows) {
     if (M <= 0) return 0;
     const int u8in = tstt_gemm_u8(c, W), size = tstt_pool_size(c->pool);
     if (tstt_quantize(c, X, M, W->K, u8in, &c->qb) || tstt_qbuf_reserve(out, M, W->N)) return -1;
     while (size > 1 && rows > 4 && (M + rows - 1) / rows < 2 * size) rows /= 2; /* enough strips for the threads */
-    fjob_t f = {c->k, W, bias, &c->qb, u8in, M, rows, out, u8out, strip};
+    fjob_t f = {c->k, act, W, bias, &c->qb, u8in, M, rows, out, u8out, strip};
     tstt_pool_run(c->pool, (M + rows - 1) / rows, ffn_task, &f);
     return 0;
 }

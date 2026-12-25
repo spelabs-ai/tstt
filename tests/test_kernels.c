@@ -310,8 +310,9 @@ static void t_subconv(const tstt_kernels *k) {
         for (int i = 0; i < C; i++) b[i] = frand(1);
         for (int i = 0; i < 3 * F1 * C; i++) in[i] = frand(2);
         int ok = 1;
-        for (int t = 0; t < (T + 1) / 2 + 1; t++) { /* includes the first and last row (padding taps) */
-            k->conv0(mel, T, F0, t, C, w, b, o);
+        for (int i = 0; i < 2 * ((T + 1) / 2 + 1); i++) { /* includes the first and last row (padding taps) */
+            const int t = i / 2, relu = i % 2;
+            k->conv0(mel, T, F0, t, C, w, b, relu, o);
             for (int f = 0; f < F1; f++) {
                 float *q = r + (size_t)f * C;
                 for (int c = 0; c < C; c++) q[c] = b[c];
@@ -325,7 +326,7 @@ static void t_subconv(const tstt_kernels *k) {
                         for (int c = 0; c < C; c++) q[c] += w[(kh * 3 + kw) * C + c] * v;
                     }
                 }
-                for (int c = 0; c < C; c++) q[c] = q[c] > 0.f ? q[c] : 0.f;
+                for (int c = 0; relu && c < C; c++) q[c] = q[c] > 0.f ? q[c] : 0.f;
             }
             if (memcmp(o, r, sizeof(float) * F1 * C)) ok = 0;
         }
@@ -541,6 +542,172 @@ static void t_lstm(const tstt_kernels *k) {
     check(worst < 2e-6, k->name, what);
 }
 
+/* GELU: SIMD lanes bit-identical to the scalar tail, and close to x Phi(x) in double precision */
+static void t_gelu(const tstt_kernels *k) {
+    if (!k->gelu) return;
+    enum { N = 1 << 18 };
+    float *a = malloc(sizeof(float) * N), *v = malloc(sizeof(float) * N);
+    for (int i = 0; i < N; i++) a[i] = -12.f + 24.f * i / N;
+    a[0] = 0.f; a[1] = -0.f; a[2] = 1e-30f; a[3] = -1e-30f; a[4] = 1e30f; a[5] = -1e30f; a[6] = NAN; a[7] = 5.6f; a[8] = -5.6f;
+    memcpy(v, a, sizeof(float) * N);
+    k->gelu(v, N);
+    int ok = 1;
+    double worst = 0;
+    for (int i = 0; i < N; i++) {
+        float one = a[i];
+        k->gelu(&one, 1);
+        if (memcmp(&one, &v[i], 4) != 0 && !(isnan(one) && isnan(v[i]))) ok = 0;
+        if (i > 8) {
+            const double e = fabs(v[i] - 0.5 * a[i] * erfc(-a[i] / sqrt(2.0)));
+            worst = e > worst ? e : worst;
+        }
+    }
+    check(ok, k->name, "gelu: SIMD bit-identical to scalar (dense sweep + specials)");
+    check(fabsf(v[4] / 1e30f - 1.f) < 1e-6f && fabsf(v[2] - 5e-31f) < 1e-33f && isnan(v[6]), k->name, "gelu specials");
+    char what[96];
+    snprintf(what, sizeof what, "gelu vs double x*Phi(x), abs err %.2e", worst);
+    check(worst < 1.5e-6, k->name, what);
+    free(a); free(v);
+}
+
+/* packed f32 GEMM (attention): against double precision, and the same bits whatever the number of rows */
+static void t_packed(const tstt_kernels *k) {
+    if (!k->gemm_packed) return;
+    static const int Ks[] = {1, 7, 64, 300}, Ns[] = {16, 48, 64, 112}, Ms[] = {1, 2, 5, 6, 7, 12, 37};
+    int ok = 1, same = 1;
+    for (int ik = 0; ik < 4; ik++)
+        for (int in = 0; in < 4; in++)
+            for (int im = 0; im < 7; im++) {
+                const int K = Ks[ik], N = Ns[in], M = Ms[im], ldx = K + 3, ldy = N + 5;
+                float *P = malloc(sizeof(float) * N * K), *X = malloc(sizeof(float) * M * ldx), *Y = malloc(sizeof(float) * M * ldy);
+                float *y1 = malloc(sizeof(float) * N);
+                for (int i = 0; i < N * K; i++) P[i] = frand(1);
+                for (int i = 0; i < M * ldx; i++) X[i] = frand(1);
+                for (int i = 0; i < M * ldy; i++) Y[i] = 77.f;
+                k->gemm_packed(P, K, N, X, ldx, M, Y, ldy);
+                for (int m = 0; m < M; m++) {
+                    k->gemm_packed(P, K, N, X + m * ldx, ldx, 1, y1, N);
+                    if (memcmp(y1, Y + m * ldy, sizeof(float) * N)) same = 0;
+                    for (int n = 0; n < N; n++) {
+                        double r = 0;
+                        for (int q = 0; q < K; q++) r += (double)X[m * ldx + q] * P[(n / 16 * K + q) * 16 + n % 16];
+                        if (fabs(r - Y[m * ldy + n]) > 1e-6 * (K + 4)) ok = 0;
+                    }
+                    for (int n = N; n < ldy; n++) if (Y[m * ldy + n] != 77.f) ok = 0; /* nothing written past N */
+                }
+                free(P); free(X); free(Y); free(y1);
+            }
+    check(ok, k->name, "gemm_packed vs double reference");
+    check(same, k->name, "gemm_packed: rows independent of the batch size");
+}
+
+/* attention through cblas_sgemm (make test-accelerate): the same bits as gemm_packed + softmax_add for M >= 4 rows. Accelerate does not
+ * promise this; a failure on new hardware or a new macOS means that transcripts there may differ in places from the other builds */
+static void t_attend_blas(const tstt_kernels *k) {
+    if (!k->gemm_packed || !tstt_attend_blas) return;
+    static const int Ms[] = {4, 12, 16, 36, 48}, dks[] = {64, 80};
+    enum { T = 1500, LD = 1504, D = 512 };
+    int same = 1;
+    float *q = malloc(sizeof(float) * 48 * D), *K = malloc(sizeof(float) * 80 * LD), *V = malloc(sizeof(float) * T * D);
+    float *pk = calloc(80 * LD, sizeof(float)), *pv = malloc(sizeof(float) * 80 * T), *zero = calloc(T, sizeof(float));
+    float *S = malloc(sizeof(float) * 48 * LD), *a = calloc(48 * D, sizeof(float)), *b = calloc(48 * D, sizeof(float));
+    for (int i = 0; i < 10; i++) {
+        const int M = Ms[i % 5], dk = dks[i / 5];
+        for (int j = 0; j < M * D; j++) q[j] = frand(1);
+        for (int j = 0; j < dk * LD; j++) K[j] = frand(3);
+        for (int j = 0; j < T * D; j++) V[j] = frand(5);
+        for (int t = 0; t < T; t++)
+            for (int c = 0; c < dk; c++) pk[t / 16 * 16 * dk + 16 * c + t % 16] = K[c * LD + t], pv[c / 16 * 16 * T + 16 * t + c % 16] = V[t * D + c];
+        tstt_attend_blas(k, K, LD, V, D, dk, T, q, D, M, a, D, zero, S);
+        k->gemm_packed(pk, dk, LD, q, D, M, S, LD);
+        for (int m = 0; m < M; m++) k->softmax_add(S + m * LD, zero, S + m * LD, T);
+        k->gemm_packed(pv, T, dk, S, LD, M, b, D);
+        for (int m = 0; m < M; m++) if (memcmp(a + m * D, b + m * D, sizeof(float) * dk)) same = 0;
+    }
+    check(same, k->name, "attention through Accelerate: bit-identical to gemm_packed");
+    check(tstt_attend_pick(k) == (same ? tstt_attend_blas : NULL), k->name, "tstt_attend_pick: Accelerate kept exactly when it matches");
+    free(q); free(K); free(V); free(pk); free(pv); free(zero); free(S); free(a); free(b);
+}
+
+/* integer-packed operand (tstt_ipack_t): the same bits as the int8 GEMM's floats through gemm_packed */
+static void t_ipack(const tstt_kernels *k) {
+    if (!k->gemm_ipack) return;
+    static const int Ks[] = {16, 64, 100}, Ns[] = {16, 64, 112}, Js[] = {64, 1280};
+    int ok = 1;
+    for (int c = 0; c < 36; c++) {
+        const int K = Ks[c % 3], N = Ns[c / 3 % 3], J = Js[c / 9 % 2], values = c / 18, M = values ? K : N, R = values ? N : K; /* GEMM: [M][R] */
+        int8_t *X = malloc((size_t)M * J), *W = malloc((size_t)R * J);
+        float *xs = malloc(sizeof(float) * M), *ws = malloc(sizeof(float) * R), *b = malloc(sizeof(float) * R), *Y = malloc(sizeof(float) * M * R);
+        float *P = malloc(sizeof(float) * K * N), *x = malloc(sizeof(float) * K), *y = malloc(sizeof(float) * N), *z = malloc(sizeof(float) * N);
+        int16_t *lo = malloc(sizeof(int16_t) * K * N);
+        const size_t wb = (size_t)(K + 7) / 8;
+        uint8_t *wide = calloc((size_t)(N / 16) * wb, 1);
+        int8_t *hi = malloc((size_t)K * N);
+        uint32_t off[8], n = 0;
+        for (int i = 0; i < M * J; i++) X[i] = irand();
+        for (int i = 0; i < R * J; i++) W[i] = irand();
+        for (int m = 0; m < M; m += 3) for (int j = 0; j < J; j += 2) X[m * J + j] = 0; /* some narrow, some wide vectors */
+        for (int j = 0; j < J; j++) X[j] = 127, W[j] = (int8_t)(c % 2 ? -127 : 127); /* the largest sum */
+        for (int i = 0; i < M; i++) xs[i] = 0.02f + frand(0.01f);
+        for (int i = 0; i < R; i++) ws[i] = 0.002f + frand(0.001f), b[i] = frand(1);
+        for (int i = 0; i < K; i++) x[i] = frand(1);
+        const mat_t w = {R, J, J, NULL, W, ws, NULL, NULL};
+        k->gemm_q8(&w, values ? b : NULL, X, xs, M, Y, 0, R);
+        for (int p = 0; p < N / 16; p++) {
+            off[p] = n;
+            for (int i = 0; i < K; i++) {
+                int32_t a[16];
+                int wd = 0;
+                for (int q = 0; q < 16; q++) {
+                    const int m = values ? i : 16 * p + q, r = values ? 16 * p + q : i;
+                    a[q] = 0;
+                    for (int j = 0; j < J; j++) a[q] += (int32_t)X[m * J + j] * W[r * J + j];
+                    P[(p * K + i) * 16 + q] = Y[m * R + r];
+                    wd |= a[q] > 32767 || a[q] < -32768;
+                    lo[(p * K + i) * 16 + q] = (int16_t)(uint16_t)((uint32_t)a[q] & 0xffffu);
+                }
+                if (wd) wide[(size_t)p * wb + (size_t)(i >> 3)] |= (uint8_t)(1u << (i & 7));
+                for (int q = 0; q < 16 && wd; q++) {
+                    int32_t t = (a[q] - (a[q] & 0xffff)) / 65536;
+                    if (t > 127) t = 127; /* 1280 * 127 * 127 needs 25 bits: outside the format */
+                    if (t < -128) t = -128;
+                    if (t != (a[q] - (a[q] & 0xffff)) / 65536) P[(p * K + i) * 16 + q] = 0, a[q] = 0, lo[(p * K + i) * 16 + q] = 0, t = 0;
+                    hi[n * 16 + q] = (int8_t)t;
+                }
+                n += (uint32_t)wd;
+            }
+        }
+        const tstt_ipack_t ip = {lo, wide, hi, off, values ? xs : ws, values ? ws : xs, values ? b : NULL, values};
+        k->gemm_packed(P, K, N, x, K, 1, y, N);
+        k->gemm_ipack(&ip, K, N, x, z);
+        if (values && J == 1280) { /* the zeroed entry still has its bias in the integer form */
+            for (int i = 0; i < K; i++) for (int p = 0; p < N / 16; p++) for (int q = 0; q < 16; q++)
+                if (P[(p * K + i) * 16 + q] == 0) P[(p * K + i) * 16 + q] = b[16 * p + q];
+            k->gemm_packed(P, K, N, x, K, 1, y, N);
+        }
+        if (memcmp(y, z, sizeof(float) * N)) ok = 0;
+        if (values && K >= 32) { /* values == 2: split K into two chunks (K0 % 8 == 0), accumulate into z */
+            const int K0 = 16, K1 = K - K0;
+            uint32_t off1[8];
+            for (int p = 0; p < N / 16; p++) {
+                uint32_t w0 = 0;
+                for (int i = 0; i < K0; i++) w0 += (wide[(size_t)p * wb + (size_t)(i >> 3)] >> (i & 7)) & 1u;
+                off1[p] = off[p] + w0;
+            }
+            for (int p = 0; p < N / 16; p++) {
+                const uint32_t o0 = off[p], o1 = off1[p];
+                const tstt_ipack_t ip0 = {lo + (size_t)p * K * 16, wide + (size_t)p * wb, hi, &o0, xs, ws + p * 16, b + p * 16, 1};
+                const tstt_ipack_t ip1 = {lo + ((size_t)p * K + K0) * 16, wide + (size_t)p * wb + (size_t)(K0 / 8), hi, &o1, xs + K0, ws + p * 16, b + p * 16, 2};
+                k->gemm_ipack(&ip0, K0, 16, x, z + p * 16);
+                k->gemm_ipack(&ip1, K1, 16, x + K0, z + p * 16);
+            }
+            if (memcmp(y, z, sizeof(float) * N)) ok = 0;
+        }
+        free(X); free(W); free(xs); free(ws); free(b); free(Y); free(P); free(x); free(y); free(z); free(lo); free(wide); free(hi);
+    }
+    check(ok, k->name, "gemm_ipack: bit-identical to gemm_q8 + gemm_packed");
+}
+
 static void t_cross(const tstt_kernels *k) {
     if (k == &tstt_kernels_scalar) return;
     const int M = 9, N = 13, K = 176;
@@ -562,7 +729,7 @@ int main(void) {
     for (int i = 0; i < n; i++) {
         const tstt_kernels *k = tabs[i];
         const int f0 = fails;
-        t_gemm_f32(k); t_quantize(k); t_gemm_q8(k); t_exp_paths(k); t_softmax(k); t_layernorm(k); t_dwconv(k); t_add(k); t_invariance(k); t_subconv(k); t_q4_row(k); t_lstm(k);
+        t_gemm_f32(k); t_quantize(k); t_gemm_q8(k); t_exp_paths(k); t_softmax(k); t_layernorm(k); t_dwconv(k); t_add(k); t_invariance(k); t_subconv(k); t_q4_row(k); t_lstm(k); t_gelu(k); t_packed(k); t_attend_blas(k); t_ipack(k);
         t_gemm_f16(k);
         t_cross(k);
         printf("%s [%s]: %s\n", fails == f0 ? "PASS" : "FAIL", k->name, fails == f0 ? "all kernel checks" : "see above");

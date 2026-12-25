@@ -1,7 +1,7 @@
 /* GEMM microbenchmark: throughput (GMAC/s) of tstt_gemm against the number of activation rows M, for the matrix
  * shapes of the model (streaming uses M = 1..8 rows per chunk). Best of 7 timing rounds, each ~20 ms.
  *   build/bench_gemm [-t threads] [-b] [-n] [-l] [-u]   -b: baseline kernels (no dotprod / AVX2), -n: x86 AVX2 even with VNNI,
- *   -a: attention shapes (110M), -u: AVX-VNNI without the weight row sums (the older sign-trick kernel instead of gemm_q8u),
+ *   -a: attention shapes (110M), -u: AVX-VNNI without the weight row sums (the AVX2 sign-trick kernel instead of gemm_q8u),
  *   -l: the shapes of the 110M FastConformer (parakeet-tdt_ctc-110m, d=512) instead of the 13M Conformer
  * Build: make build/bench_gemm (links the library, so it measures exactly what the engine runs). Without
  * -DTSTT_BENCH_THREADS it builds against the older API (tstt_gemm(k, ..., qbuf)), for before/after runs. */

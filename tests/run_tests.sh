@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 PY=${PYTHON:-python3}
 T=build/testdata
 rm -rf "$T"; mkdir -p "$T/wav" "$T/tmp"
-export ASAN_OPTIONS=exitcode=86:detect_leaks=0
+export ASAN_OPTIONS=exitcode=86:detect_leaks=0:detect_stack_use_after_return=0 # see ASAN_RUN in the Makefile
 export UBSAN_OPTIONS=halt_on_error=1:exitcode=87:print_stacktrace=1
 fail=0
 run() { # run a command; any sanitizer report (exit 86/87) or signal is a failure

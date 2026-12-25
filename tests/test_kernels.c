@@ -601,13 +601,14 @@ static void t_packed(const tstt_kernels *k) {
     check(same, k->name, "gemm_packed: rows independent of the batch size");
 }
 
-/* attention through cblas_sgemm (make test-accelerate): the same bits as gemm_packed + softmax_add for M >= 4 rows. Accelerate does not
- * promise this; a failure on new hardware or a new macOS means that transcripts there may differ in places from the other builds */
+/* attention through cblas_sgemm (macOS arm64): on Apple M2 the same bits as gemm_packed + softmax_add for M >= 4 rows. Accelerate does
+ * not promise this, and other Macs differ, so a difference is not a failure: tstt_attend_pick must then keep gemm_packed. The check is
+ * that Accelerate is used exactly where it matches on Whisper's head size (dk 64). */
 static void t_attend_blas(const tstt_kernels *k) {
     if (!k->gemm_packed || !tstt_attend_blas) return;
     static const int Ms[] = {4, 12, 16, 36, 48}, dks[] = {64, 80};
     enum { T = 1500, LD = 1504, D = 512 };
-    int same = 1;
+    int same = 1, same64 = 1;
     float *q = malloc(sizeof(float) * 48 * D), *K = malloc(sizeof(float) * 80 * LD), *V = malloc(sizeof(float) * T * D);
     float *pk = calloc(80 * LD, sizeof(float)), *pv = malloc(sizeof(float) * 80 * T), *zero = calloc(T, sizeof(float));
     float *S = malloc(sizeof(float) * 48 * LD), *a = calloc(48 * D, sizeof(float)), *b = calloc(48 * D, sizeof(float));
@@ -622,10 +623,12 @@ static void t_attend_blas(const tstt_kernels *k) {
         k->gemm_packed(pk, dk, LD, q, D, M, S, LD);
         for (int m = 0; m < M; m++) k->softmax_add(S + m * LD, zero, S + m * LD, T);
         k->gemm_packed(pv, T, dk, S, LD, M, b, D);
-        for (int m = 0; m < M; m++) if (memcmp(a + m * D, b + m * D, sizeof(float) * dk)) same = 0;
+        for (int m = 0; m < M; m++) if (memcmp(a + m * D, b + m * D, sizeof(float) * dk)) same = 0, same64 &= dk != 64;
     }
-    check(same, k->name, "attention through Accelerate: bit-identical to gemm_packed");
-    check(tstt_attend_pick(k) == (same ? tstt_attend_blas : NULL), k->name, "tstt_attend_pick: Accelerate kept exactly when it matches");
+    const int used = tstt_attend_pick(k) != NULL;
+    if (!same) printf("info [%s] attention through Accelerate differs from gemm_packed here (dk 64: %s); Accelerate %s\n", k->name,
+                      same64 ? "same" : "differs", used ? "used" : "not used");
+    check(used == same64, k->name, "tstt_attend_pick: Accelerate used exactly where it matches gemm_packed");
     free(q); free(K); free(V); free(pk); free(pv); free(zero); free(S); free(a); free(b);
 }
 

@@ -43,6 +43,9 @@ X86_vnni   := $(X86_avx2) -mavxvnni
 X86_avx512 := $(X86_avx2) -mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512vnni
 KEXTRA_x86 := -DTSTT_EMIT_X86_VNNI_TABLE
 SAN     := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
+# ASan's fake stack (detect_stack_use_after_return, on by default from GCC 13) aligns frames to 32 bytes, while GCC gives local
+# arrays 64 when it zeroes them with AVX-512 stores: a crash in the sanitizer build only (GCC bug 110027)
+ASAN_RUN := detect_stack_use_after_return=0
 
 ifneq (,$(filter $(ARCH),arm64 aarch64))
   BASEFLAGS ?= -march=armv8-a
@@ -177,9 +180,9 @@ build/asan/test_kernels: tests/test_kernels.c $(ASAN_KOBJ) build/asan/dispatch.o
 test: build/tstt build/test_kernels build/test_loader build/asan/tstt build/asan/test_loader build/asan/test_kernels \
       build/test_serve build/asan/test_serve
 	./build/test_kernels
-	./build/asan/test_kernels
+	ASAN_OPTIONS=$(ASAN_RUN) ./build/asan/test_kernels
 	./build/test_serve
-	ASAN_OPTIONS=detect_leaks=0 ./build/asan/test_serve --fuzz 50000
+	ASAN_OPTIONS=$(ASAN_RUN):detect_leaks=0 ./build/asan/test_serve --fuzz 50000
 	PYTHON=$(PYTHON) sh tests/run_tests.sh
 
 # release binaries for this machine's OS/arch into dist/ (see tools/release.sh for all platforms)

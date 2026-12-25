@@ -7,12 +7,13 @@
  * Load options (for A/B measurements; defaults are the fastest measured configuration):
  *   --q4-grouped   keep int4 weights on the grouped kernel      --attn-f32   fp32 attention products
  *   --baseline     no optional CPU features (no dotprod/AVX2)   --dequant    int8/int4 -> fp32 at load
- *   --no-vnni      x86: AVX2 table even if the CPU has AVX-VNNI  --ctc        CTC head even if the file has a TDT head
+ *   --no-vnni      x86: AVX2 table even with AVX-VNNI / AVX-512  --ctc        CTC head even if the file has a TDT head
  *   --no-fp16      arm64: no f16 GEMM (f16 weights -> f32 at load)
  *   --no-pos-cache recompute the attention position rows per utterance (A/B; same results)
  *   --fast-lstm    TDT: vectorized LSTM sigmoid / tanh (not libm; LSTM state differs in the last bits)
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)
  *   --no-style-guard   Cohere: no punctuation guard (plain greedy output, as the reference implementation gives it)
+ *   --lang CODE    Cohere / Whisper: language ("en", "de", ...; default auto)   --task transcribe|translate  Whisper
  *   -t N           N threads (default 1; results are identical for any N)
  * Timing (model load, total audio, total compute, RTF) goes to stderr. Compute time excludes WAV file I/O. */
 #define _POSIX_C_SOURCE 200809L
@@ -44,7 +45,7 @@ static double now(void) {
 static double total_audio = 0, total_compute = 0;
 static char text[1 << 16];
 static int use_chunk = 0;
-static float chunk_s = 0.0f; /* 0 = model default (20 s Conformer, 30 s Cohere) */
+static float chunk_s = 0.0f; /* 0 = model default (20 s Conformer, 30 s Cohere / Whisper) */
 
 static int run(tstt_model *m, const char *id, const char *path) {
     float *a = NULL;
@@ -65,7 +66,7 @@ static int run(tstt_model *m, const char *id, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *model = NULL, *list = NULL, *dumpdir = NULL, *lang = NULL, *mode = NULL;
+    const char *model = NULL, *list = NULL, *dumpdir = NULL, *lang = NULL, *mode = NULL, *task = NULL;
     int first = argc, flags = 0, threads = 1;
     if (argc > 1 && !strcmp(argv[1], "serve")) return tstt_serve_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("tstt %s\n", TSTT_VERSION); return 0; }
@@ -87,6 +88,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--chunk")) use_chunk = 1;
         else if (!strcmp(argv[i], "--chunk-s") && i + 1 < argc) { use_chunk = 1; chunk_s = (float)atof(argv[++i]); }
         else if (!strcmp(argv[i], "--lang") && i + 1 < argc) lang = argv[++i];
+        else if (!strcmp(argv[i], "--task") && i + 1 < argc) task = argv[++i];
         else if (!strcmp(argv[i], "--clean")) mode = "clean";
         else if (!strcmp(argv[i], "--verbatim")) mode = "verbatim";
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
@@ -94,7 +96,7 @@ int main(int argc, char **argv) {
     }
     if (!model || (!list && first >= argc)) {
         fprintf(stderr, "usage: %s -m model.tstt [--dump DIR] [--chunk] [--chunk-s SEC] [--lang CODE] [--verbatim|--clean]\n"
-                        "       [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16]\n"
+                        "       [--task transcribe|translate] [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16]\n"
                         "       [--no-pos-cache] [--fast-lstm] [--no-file-rowsums] [--no-style-guard] [-t threads] (-l list.tsv | file.wav ...)\n"
                         "       %s serve [--port N] [--model FILE] ...   local app for the web app (--help for options)\n",
                 argv[0], argv[0]);
@@ -107,6 +109,7 @@ int main(int argc, char **argv) {
     if (dumpdir) tstt_set_dump_dir(m, dumpdir);
     if (lang && tstt_set_language(m, lang) != 0) { fprintf(stderr, "tstt: unsupported language '%s'\n", lang); tstt_free(m); return 1; }
     if (mode && tstt_set_mode(m, mode) != 0) { fprintf(stderr, "tstt: unsupported mode '%s'\n", mode); tstt_free(m); return 1; }
+    if (task && tstt_set_task(m, task) != 0) { fprintf(stderr, "tstt: unsupported task '%s'\n", task); tstt_free(m); return 1; }
     if (threads > 1) threads = tstt_set_threads(m, threads);
     int err = 0;
     if (list) {

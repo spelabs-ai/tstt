@@ -139,25 +139,34 @@ static __attribute__((noinline)) void rows_q8_p8(const int8_t *xp0, int K, const
     }
 }
 
-static void tile_q8_1x4_k32(const int8_t *x, int K, const int8_t *w, const float *ws, float xs0, const float *bias, float *y) {
-    const int8_t *w0 = w, *w1 = w0 + K, *w2 = w1 + K, *w3 = w2 + K;
-    int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
-    int32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
-    int k = 0;
-    for (; k + 32 <= K; k += 32) {
-        const int8x16_t x0 = vld1q_s8(x + k), x1 = vld1q_s8(x + k + 16);
-        a0 = vdotq_s32(a0, x0, vld1q_s8(w0 + k)); b0 = vdotq_s32(b0, x1, vld1q_s8(w0 + k + 16));
-        a1 = vdotq_s32(a1, x0, vld1q_s8(w1 + k)); b1 = vdotq_s32(b1, x1, vld1q_s8(w1 + k + 16));
-        a2 = vdotq_s32(a2, x0, vld1q_s8(w2 + k)); b2 = vdotq_s32(b2, x1, vld1q_s8(w2 + k + 16));
-        a3 = vdotq_s32(a3, x0, vld1q_s8(w3 + k)); b3 = vdotq_s32(b3, x1, vld1q_s8(w3 + k + 16));
+/* MR x 4 tile, two vectors along K at once: one or two rows are the decoders' matrix-vector products, whose weights mostly come from
+ * memory (all layers, the LM head). Four weight streams keep the hardware prefetchers going; with eight (2 x 8 tiles) Apple M2
+ * reads them at half the speed. */
+SDOT_AI void tile_q8_mrx4_k32(const int8_t *x, int K, const int8_t *w, const float *ws, const float *xs, const float *bias,
+                              float *y, int ldy, const int MR) {
+    int32x4_t c[2][8];
+    SDOT_UNROLL
+    for (int i = 0; i < 4 * MR; i++) c[0][i] = c[1][i] = vdupq_n_s32(0);
+    for (int k = 0; k < K; k += 32) {
+        const int two = k + 32 <= K; /* K % 32 == 16: a last single vector */
+        SDOT_UNROLL
+        for (int j = 0; j < 4; j++) {
+            const int8_t *wj = w + (size_t)j * K + k;
+            const int8x16_t b0 = vld1q_s8(wj), b1 = two ? vld1q_s8(wj + 16) : vdupq_n_s8(0);
+            SDOT_UNROLL
+            for (int i = 0; i < MR; i++) {
+                const int8_t *xi = x + (size_t)i * K + k;
+                c[0][4 * i + j] = vdotq_s32(c[0][4 * i + j], vld1q_s8(xi), b0);
+                if (two) c[1][4 * i + j] = vdotq_s32(c[1][4 * i + j], vld1q_s8(xi + 16), b1);
+            }
+        }
     }
-    if (k < K) {
-        const int8x16_t x0 = vld1q_s8(x + k);
-        a0 = vdotq_s32(a0, x0, vld1q_s8(w0 + k)); a1 = vdotq_s32(a1, x0, vld1q_s8(w1 + k));
-        a2 = vdotq_s32(a2, x0, vld1q_s8(w2 + k)); a3 = vdotq_s32(a3, x0, vld1q_s8(w3 + k));
-    }
-    a0 = vaddq_s32(a0, b0); a1 = vaddq_s32(a1, b1); a2 = vaddq_s32(a2, b2); a3 = vaddq_s32(a3, b3);
-    neon_epilogue_4(a0, a1, a2, a3, vld1q_f32(ws), bias ? vld1q_f32(bias) : vdupq_n_f32(0.f), xs0, y);
+    SDOT_UNROLL
+    for (int i = 0; i < 4 * MR; i++) c[0][i] = vaddq_s32(c[0][i], c[1][i]);
+    SDOT_UNROLL
+    for (int i = 0; i < MR; i++)
+        neon_epilogue_4(c[0][4 * i], c[0][4 * i + 1], c[0][4 * i + 2], c[0][4 * i + 3], vld1q_f32(ws), bias ? vld1q_f32(bias) : vdupq_n_f32(0.f),
+                        xs[i], y + (size_t)i * ldy);
 }
 
 SDOT_AI void tile_q8_sdot(const int8_t *x, int K, const int8_t *w, const float *ws, const float *xs, const float *bias,
@@ -279,21 +288,22 @@ void tstt_gemm_q8_sdot(const mat_t *W, const float *bias, const int8_t *X, const
         }
     }
     for (; m + 4 <= M; m += 4) SDOT_ROWS(4, 4);
-    if (M - m == 1) {
+    if (M - m == 1 || M - m == 2) {
+        const int mr = M - m;
         const int8_t *x = X + (size_t)m * K;
         float *y = Y + (size_t)m * N;
         int n = n0;
-        for (; n + 4 <= n1; n += 4)
-            tile_q8_1x4_k32(x, K, W->q + (size_t)n * K, W->s + n, xs[m], bias ? bias + n : NULL, y + n);
+        for (; n + 4 <= n1; n += 4) {
+            const int8_t *w = W->q + (size_t)n * K;
+            if (mr == 1) tile_q8_mrx4_k32(x, K, w, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, 1);
+            else tile_q8_mrx4_k32(x, K, w, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, 2);
+        }
         for (; n < n1; n++)
-            y[n] = TSTT_FMAF(dot_q_sdot(x, W->q + (size_t)n * K, W->s + n, K, K), xs[m], bias ? bias[n] : 0.f);
+            for (int i = 0; i < mr; i++)
+                y[(size_t)i * N + n] = TSTT_FMAF(dot_q_sdot(x + (size_t)i * K, W->q + (size_t)n * K, W->s + n, K, K), xs[m + i], bias ? bias[n] : 0.f);
         return;
     }
-    switch (M - m) {
-    case 3: SDOT_ROWS(3, 8); break;
-    case 2: SDOT_ROWS(2, 8); break;
-    default: break;
-    }
+    if (M - m == 3) SDOT_ROWS(3, 8);
 }
 #else
 typedef int tstt_arm64_sdot_unused;

@@ -44,20 +44,26 @@ int tstt_read_wav(const char *path, float **samples, int *n_samples) {
             const int frame = bits / 8 * nch;
             const uint64_t n64 = bytes / (uint64_t)frame;
             if (n64 > (uint64_t)INT_MAX || n64 > (uint64_t)(SIZE_MAX / sizeof(float))) goto done;
-            const size_t nbytes = (size_t)n64 * frame;
-            uint8_t *raw = (uint8_t *)malloc(nbytes ? nbytes : 1);
+            enum { BLOCK = 1 << 16 }; /* a multiple of every frame size: the file is never held next to the floats */
+            uint8_t *raw = (uint8_t *)malloc(BLOCK);
             float *out = (float *)malloc(sizeof(float) * (n64 ? (size_t)n64 : 1));
             if (!raw || !out) { free(raw); free(out); goto done; }
-            const size_t got = fread(raw, 1, nbytes, f);
-            const int n = (int)(got / (size_t)frame);
-            for (int i = 0; i < n; i++) {
-                float acc = 0.f;
-                for (int c = 0; c < nch; c++) {
-                    const uint8_t *p = raw + ((size_t)i * nch + c) * (bits / 8);
-                    if (fmt == 1) acc += (float)(int16_t)rd16(p) / 32768.f;
-                    else { uint32_t u = rd32(p); float v; memcpy(&v, &u, 4); acc += v; }
+            int n = 0;
+            for (uint64_t left = n64 * (uint64_t)frame; left;) {
+                const size_t want = left < BLOCK ? (size_t)left : BLOCK, got = fread(raw, 1, want, f);
+                const int nb = (int)(got / (size_t)frame);
+                for (int i = 0; i < nb; i++) {
+                    float acc = 0.f;
+                    for (int c = 0; c < nch; c++) {
+                        const uint8_t *p = raw + ((size_t)i * nch + c) * (bits / 8);
+                        if (fmt == 1) acc += (float)(int16_t)rd16(p) / 32768.f;
+                        else { uint32_t u = rd32(p); float v; memcpy(&v, &u, 4); acc += v; }
+                    }
+                    out[n + i] = acc / nch;
                 }
-                out[i] = acc / nch;
+                n += nb;
+                left -= want;
+                if (got < want) break;
             }
             free(raw);
             *samples = out;

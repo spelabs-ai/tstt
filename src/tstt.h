@@ -1,6 +1,6 @@
 /* tstt: tiny speech-to-text inference engine (C99, no dependencies).
- * Runs NeMo Conformer-CTC and FastConformer hybrid TDT/CTC models converted with tools/convert.py. Offline
- * (whole-utterance) mode. Files with a TDT head decode with greedy TDT by default (TSTT_FLAG_CTC: CTC head). */
+ * Runs NeMo Conformer-CTC and FastConformer hybrid TDT/CTC models converted with tools/convert.py, Cohere Transcribe 2
+ * (tools/convert_cohere.py) and OpenAI Whisper (tools/convert_whisper.py). Offline (whole-utterance) mode. Files with a TDT head decode with greedy TDT by default (TSTT_FLAG_CTC: CTC head). */
 #ifndef TSTT_H
 #define TSTT_H
 #include <stddef.h>
@@ -18,9 +18,9 @@ typedef struct tstt_state tstt_state;
                                         instead of requantizing them to per-channel int8 at load */
 #define TSTT_FLAG_F32_ATTENTION 2    /* quantized models: keep QK^T, QP^T and AV in fp32 instead of int8 */
 #define TSTT_FLAG_BASELINE_KERNELS 4 /* ignore optional CPU features (arm64 dotprod, x86 AVX2) */
-#define TSTT_FLAG_DEQUANT 8          /* dequantize int8/int4/f16 weights to fp32 at load (useful with the Accelerate
-                                        build, where fp32 GEMM is the fastest path) */
-#define TSTT_FLAG_NO_VNNI 16         /* x86: use the AVX2 table even if the CPU has AVX-VNNI (A/B measurement) */
+#define TSTT_FLAG_DEQUANT 8          /* dequantize int8/int4/f16 weights to fp32 at load (slower; for
+                                        accuracy checks) */
+#define TSTT_FLAG_NO_VNNI 16         /* x86: use the AVX2 table even if the CPU has AVX-VNNI or AVX-512 (A/B measurement) */
 #define TSTT_FLAG_CTC 32             /* decode with the CTC head even if the file also has a TDT head (TDT is the
                                         default for such files: more accurate, slightly slower) */
 #define TSTT_FLAG_NO_FP16 64         /* arm64: no f16 GEMM even if the CPU has FP16 arithmetic (f16 weights are then
@@ -29,7 +29,7 @@ typedef struct tstt_state tstt_state;
                                         caching them per model (A/B measurement; results are the same) */
 #define TSTT_FLAG_FAST_LSTM 256      /* TDT: LSTM sigmoid / tanh on the vectorized exp of the kernel table instead of
                                         libm expf / tanhf (faster decoding; the LSTM state differs in the last bits) */
-#define TSTT_FLAG_NO_FILE_ROWSUMS 512 /* x86 AVX-VNNI: compute the int8 weight row sums at load even when the file stores
+#define TSTT_FLAG_NO_FILE_ROWSUMS 512 /* x86 AVX-VNNI / AVX-512: compute the int8 weight row sums at load even when the file stores
                                         them (tools/add_rowsums.py; A/B measurement; results are the same) */
 #define TSTT_FLAG_NO_STYLE_GUARD 1024 /* Cohere v3: turn off the decoder punctuation guard (src/cohere.inc) and keep the
                                         model's plain greedy output, as the reference implementation gives it */
@@ -58,7 +58,7 @@ void tstt_free(tstt_model *m);
 int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap);
 
 /* Long-audio chunked transcription: splits audio at low-energy pauses into windows of up to max_chunk_s seconds
- * (default 20.0f if <= 0), transcribes windows concurrently across the model's thread pool on one shared immutable
+ * (if <= 0: 20 s, or 30 s for Cohere and Whisper models), transcribes windows concurrently across the model's thread pool on one shared immutable
  * model, and joins transcripts in exact chronological order (deterministic across any thread count). */
 int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap);
 
@@ -83,14 +83,18 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
 int tstt_set_threads(tstt_model *m, int n);
 int tstt_get_threads(const tstt_model *m);
 
-/* Multilingual / transcript-mode options (used by Cohere Transcribe 2 models; ignored / return 0 on other models).
- * lang: 2-letter ISO code ("en", "ar", "zh", ...), or NULL / "" / "auto" for automatic language detection (default).
- * mode: "verbatim" (default, keeps fillers/repetitions) or "clean". Stored per tstt_state so one immutable model can
+/* Multilingual / transcript-mode options (ignored / return 0 on models without them).
+ * lang (Cohere Transcribe 2, Whisper): ISO code ("en", "ar", "zh", ...), or NULL / "" / "auto" for automatic language
+ *   detection (default; Whisper detects it per 30 s window).
+ * task (Whisper): "transcribe" (default) or "translate" (to English; -1 on English-only models).
+ * mode (Cohere): "verbatim" (default, keeps fillers/repetitions) or "clean". Stored per tstt_state so one immutable model can
  * serve concurrent sessions in different languages. Returns 0 on success, -1 on unsupported language/mode. */
 int tstt_state_set_language(tstt_state *st, const char *lang);
 int tstt_state_set_mode(tstt_state *st, const char *mode);
+int tstt_state_set_task(tstt_state *st, const char *task);
 int tstt_set_language(tstt_model *m, const char *lang);
 int tstt_set_mode(tstt_model *m, const char *mode);
+int tstt_set_task(tstt_model *m, const char *task);
 
 /* Debug: if set, intermediate activations are written as raw float32 files into this directory
  * (mel.f32 [T][80], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */

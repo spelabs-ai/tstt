@@ -7,6 +7,7 @@ The headline numbers, how they were measured, and what they do **not** show. Eve
 - [Accuracy (LibriSpeech)](#accuracy-librispeech)
 - [Tiny model (13M)](#tiny-model-13m)
 - [Apple M2](#apple-m2)
+- [Whisper (OpenAI)](#whisper-openai)
 - [WebAssembly](#webassembly)
 - [Size and load time](#size-and-load-time)
 - [Methodology](#methodology)
@@ -254,6 +255,51 @@ The ggml engines were built two ways on Apple silicon; the faster configuration 
 keeps ggml's tinyBLAS path; the default `-mcpu=native` build with i8mm was 1.5× slower here). transcribe.cpp on the
 M2's **GPU** (Metal) ran at 0.0094, which tstt on 4 CPU threads beats (0.0050).
 
+## Whisper (OpenAI)
+
+tstt against [whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the same OpenAI checkpoints. Both decode greedily
+without timestamps (whisper.cpp: `-bs 1 -bo 1 -nt`). tstt uses its int8 files (`convert_whisper.py --quant q8
+--rowsums`), whisper.cpp both its f16 and its Q8_0 files; the faster of the two is shown for time. Compute time is wall
+time without model load, median of 3 runs (large-v3-turbo on one thread: 1 run). "20 clips" is 156 s of LibriSpeech
+test-clean in 20 files; "5 min" is one 303 s file of LibriSpeech speech, passed with `--chunk` to tstt.
+
+**Machine:** AMD EPYC Turin VM, 8 cores (16 vCPUs), AVX-512 with VNNI, Ubuntu 22.04, gcc 11.4. Runs pinned to one
+vCPU per core. whisper.cpp `c331e9c`, `cmake -DCMAKE_BUILD_TYPE=Release` (native, AVX-512 on), CPU only.
+
+| Model | Audio | tstt 1 / 4 / 8 threads | whisper.cpp 1 / 4 / 8 threads | Speedup 1 / 4 / 8 | Peak RSS tstt / whisper.cpp f16 / Q8_0 |
+|---|---|---|---|---|---|
+| tiny | 20 clips | 5.24 / 1.71 / 1.05 s | 18.89 / 5.94 / 3.63 s | 3.6 / 3.5 / 3.4× | 61 / 152 / 120 MiB |
+| tiny | 5 min | 4.93 / 1.61 / 1.26 s | 16.91 / 6.23 / 3.81 s | 3.4 / 3.9 / 3.0× | 87 / 263 / 231 MiB |
+| base | 20 clips | 10.44 / 3.34 / 2.26 s | 40.74 / 12.22 / 7.30 s | 3.9 / 3.7 / 3.2× | 106 / 242 / 178 MiB |
+| base | 5 min | 9.85 / 3.33 / 2.63 s | 35.74 / 11.74 / 7.17 s | 3.6 / 3.5 / 2.7× | 143 / 352 / 290 MiB |
+| small | 20 clips | 40.92 / 14.74 / 10.38 s | 143.84 / 43.74 / 27.44 s | 3.5 / 3.0 / 2.6× | 312 / 637 / 425 MiB |
+| small | 5 min | 33.57 / 14.42 / 11.53 s | 105.12 / 37.23 / 25.11 s | 3.1 / 2.6 / 2.2× | 386 / 750 / 537 MiB |
+| large-v3-turbo | 20 clips | 143.1 / 40.7 / 23.0 s | 712.9 / 176.5 / 91.5 s | 5.0 / 4.3 / 4.0× | 858 / 1,743 / 1,026 MiB |
+| large-v3-turbo | 5 min | 98.0 / 30.7 / 19.4 s | 419.0 / 111.8 / 62.2 s | 4.3 / 3.6 / 3.2× | 913 / 1,862 / 1,146 MiB |
+
+**Accuracy** (WER after Whisper's `EnglishTextNormalizer`), 20 clips: tiny 6.34% (whisper.cpp f16 5.85%, Q8_0 6.34%),
+base 2.68% (1.95%, 1.95%), small 0.73% (both 0.73%), large-v3-turbo 0.24% (f16 0.24%, Q8_0 0.49%). On the 5 min file
+tstt scores 5.07, 1.52, 0.89 and 0.51%. whisper.cpp with `-nt` moves through long audio in fixed 30 s windows and scores
+much worse there (5.2 to 39%); with timestamps on (8 threads, one run) it scores 4.31, 2.28, 1.01 and 0.38% in 4.5, 9.0,
+31.5 and 95.9 s. Compare long-form accuracy with those numbers.
+
+**Apple M2** (MacBook Air, 4 performance cores, no fan), compute seconds, median of 3 alternating runs with pauses:
+
+| Model | Audio | tstt 4 threads | tstt 1 thread | whisper.cpp CPU 4 threads | whisper.cpp CPU 1 thread | whisper.cpp Metal (GPU) |
+|---|---|---:|---:|---:|---:|---:|
+| tiny | 20 clips | **1.43** | 3.62 | 3.64 | 8.31 | 2.16 |
+| tiny | 5 min | **1.28** | 3.14 | 3.80 | 7.74 | 3.03 |
+| base | 20 clips | **2.84** | 7.78 | 6.22 | 15.64 | 3.55 |
+| base | 5 min | **2.54** | 6.59 | 6.29 | 13.80 | 4.54 |
+
+On macOS arm64 the encoder attention runs on Apple's matrix unit through Accelerate (checked at load to give the same
+bits as the built-in kernel; `make ACCELERATE=0` builds without it, about 1.5× slower on the encoder). The transcripts
+are the same with and without it.
+
+**Caveats.** The x86 machine is a cloud VM: runs were pinned, alternated and repeated, but other tenants add noise.
+tstt's base model loses 0.7 points on the 20 clips against whisper.cpp; on the 5 min file it is ahead. Peak memory
+includes memory-mapped weights. tstt has no beam search and no timestamps yet.
+
 ## WebAssembly
 
 The full engine compiled to WebAssembly (WASI), single-threaded, run in **Node** (Tiny model, int8, earlier build):
@@ -294,8 +340,8 @@ WASM transcripts are identical across hosts and builds, and the fp32 WASM build 
 
 | | tstt | ONNX Runtime (sherpa-onnx) | transcribe.cpp | parakeet.cpp |
 |---|---:|---:|---:|---:|
-| Binary, stripped (x86-64, gcc 13) | **309 KB** (libc + libm only) | 27 KB driver + 5.8 MB + 27.0 MB | 4.65 MB + libstdc++ | 2.97 MB + libstdc++, libgomp |
-| Binary, stripped (arm64, Apple clang) | **235 KB** | | | |
+| Binary, stripped (x86-64, gcc 11) | **364 KB** (libc + libm only) | 27 KB driver + 5.8 MB + 27.0 MB | 4.65 MB + libstdc++ | 2.97 MB + libstdc++, libgomp |
+| Binary, stripped (arm64, Apple clang) | **289 KB** | | | |
 | Load, Accurate int8 | **0.6 ms** ⁵ | ~500 ms | 51 ms | 78–92 ms |
 | Model file, Accurate 8-bit | 117 MB | 137 MB | 135 MB | 178 MB |
 

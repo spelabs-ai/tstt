@@ -60,6 +60,16 @@ python3 tools/add_rowsums.py models/accurate.q8.tstt models/accurate.q8rs.tstt
 .venv/bin/python tools/convert_cohere.py models/cohere-nano models/cohere_nano.q8.tstt --quant q8 --rowsums
 ```
 
+OpenAI Whisper (multilingual and `.en` checkpoints; needs config.json, generation_config.json, preprocessor_config.json,
+vocab.json, added_tokens.json and model.safetensors from Hugging Face):
+
+```sh
+# https://huggingface.co/openai/whisper-base into models/whisper-base/
+.venv/bin/python tools/convert_whisper.py models/whisper-base models/whisper-base.q8.tstt --quant q8 --rowsums
+build/tstt -m models/whisper-base.q8.tstt -t 4 --lang en hello.wav      # omit --lang to detect the language
+build/tstt -m models/whisper-base.q8.tstt -t 4 --task translate rede.wav  # any language -> English
+```
+
 `tools/convert_cohere.py` reads `.safetensors` directly with `numpy` and `torch` (no `transformers` or `safetensors`
 package needed). It folds encoder BatchNorm into the depthwise convolutions in fp64, folds the 0.5 Macaron scale into
 FFN down projections, folds `1/sqrt(d_k)` into `q_norm`, fuses `encoder_bridge` into decoder cross-attention K/V
@@ -125,8 +135,13 @@ architecture parameters, prompt token IDs, and the supported language code table
 `tok.meta` (`u16[V]` token classes for normal pieces, special tokens, and `<0xNN>` UTF-8 byte fallbacks), 128-bin
 `fe.window` and `fe.fb`, encoder layers `e{i}.*`, decoder layers `d{i}.*` with fused cross-KV, and the single tied
 `d.emb.w` matrix.
+**Version 4** (`tools/convert_whisper.py`) stores a Whisper model: `whisper.cfg` (architecture, every special token ID, the
+language table and the suppressed token lists, all from the checkpoint's own files), `tok.bytes` (each token's raw bytes
+with a length prefix), the conv stem `sub.c1` / `sub.c2` as `[out][3 × in]` matrices, encoder layers `e{i}.*`, decoder
+layers `d{i}.*` (`s` self-attention, `x` cross-attention, `m` MLP), positions `e.pos` / `d.pos`, and the tied `d.emb.w`.
+1/√d_k is folded into the query projections.
 
-`tools/add_rowsums.py` (or `--rowsums` in `convert_cohere.py`) adds one raw-bytes tensor `<matrix>.ws` (N little-endian
+`tools/add_rowsums.py` (or `--rowsums` in `convert_cohere.py` and `convert_whisper.py`) adds one raw-bytes tensor `<matrix>.ws` (N little-endian
 int32) per int8 per-channel matrix. The version and every existing tensor stay the same, so older engines read these
 files and ignore the extra tensors.
 
@@ -138,5 +153,5 @@ hop 160, window 400, plus head dimension caps such as `dk <= 256`); for every te
 dtype, 1–4 dimensions, a byte size matching dtype × shape, a 64-byte-aligned offset inside the file (overflow-safe),
 and for quantized tensors a group that divides K with a scale block of exactly the right size; every matrix and vector
 shape against the values implied by the hyper-parameters; stored row sums within the range a sum of K int8 values can
-have; and a bounded walk over the vocabulary and `cohere.cfg` tables. A malformed file returns NULL, never crashes;
-`make test` runs crafted-file corpora (including v3 `tinycohere`) and random mutations under AddressSanitizer.
+have; and a bounded walk over the vocabulary and the `cohere.cfg` / `whisper.cfg` tables. A malformed file returns NULL, never crashes;
+`make test` runs crafted-file corpora (including v3 `tinycohere` and v4 `tinywhisper`) and random mutations under AddressSanitizer.

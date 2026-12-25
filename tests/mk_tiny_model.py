@@ -144,6 +144,57 @@ for fc, tdt, stem in ((False, False, "tiny"), (True, False, "tinyfc"), (True, Tr
         write(os.path.join(out, f"{stem}.{q}.tstt"), q, T, C, fc, tdt)
 
 
+def serialize(path, version, quant, T, raw, hp):
+    """T: (name, rows-or-flat, quantizable: True, False or "q8" (int8 in the q4 file too)); raw: (name, bytes)."""
+    blobs, entries, off = [], [], 0
+
+    def add(b):
+        nonlocal off
+        off = (off + 63) & ~63
+        blobs.append((off, b)); s = off; off += len(b); return s
+
+    for name, a, q in T:
+        sh = shape_of(a)
+        if q and quant == "f16":
+            f = flat(a); o1 = add(struct.pack(f"<{len(f)}e", *f))
+            entries.append((name, 4, sh, 0, o1, 2 * len(f), 0, 0))
+        elif q and quant != "f32":
+            n, k = sh
+            if quant == "q8" or q == "q8":
+                qv, sc = [], []
+                for r in a:
+                    s = max(abs(x) for x in r) / 127 or 1.0
+                    sc.append(s); qv += [max(-127, min(127, round(x / s))) for x in r]
+                o1 = add(struct.pack(f"<{n * k}b", *qv)); o2 = add(struct.pack(f"<{n}f", *sc))
+                entries.append((name, 1, sh, k, o1, n * k, o2, 4 * n))
+            else:
+                G = 16; qv, sc = [], []
+                for r in a:
+                    for g in range(k // G):
+                        grp = r[g * G:(g + 1) * G]
+                        s = struct.unpack("<e", struct.pack("<e", max(abs(x) for x in grp) / 7 or 1e-3))[0]
+                        sc.append(s); qv += [max(-8, min(7, round(x / s))) for x in grp]
+                packed = bytes(((qv[2 * i] & 15) | ((qv[2 * i + 1] & 15) << 4)) for i in range(len(qv) // 2))
+                o1 = add(packed); o2 = add(struct.pack(f"<{len(sc)}e", *sc))
+                entries.append((name, 2, sh, G, o1, len(packed), o2, 2 * len(sc)))
+        else:
+            f = flat(a); o1 = add(struct.pack(f"<{len(f)}f", *f))
+            entries.append((name, 0, sh, 0, o1, 4 * len(f), 0, 0))
+    for name, b in raw:
+        o1 = add(b); entries.append((name, 3, (len(b),), 0, o1, len(b), 0, 0))
+    hdr = struct.pack("<4sII16I", b"TSTT", version, len(entries), *hp)
+    base = (len(hdr) + 128 * len(entries) + 63) & ~63
+    with open(path, "wb") as fh:
+        fh.write(hdr)
+        for name, dt, sh, G, a1, n1, a2, n2 in entries:
+            s4 = list(sh) + [1] * (4 - len(sh))
+            fh.write(struct.pack("<64sII4IIIQQQQ", name.encode(), dt, len(sh), *s4, G, 0, base + a1, n1, (base + a2) if n2 else 0, n2))
+        fh.write(b"\0" * (base - fh.tell()))
+        for s, b in blobs:
+            fh.write(b"\0" * (base + s - fh.tell())); fh.write(b)
+
+
+
 def write_cohere(path, quant):
     Le, de, He, dke, dffe, ksz, Cc, nmel = 2, 32, 2, 16, 32, 5, 16, 32
     Ld, dd, Hd, Hkv, dkd, dffd, Vc, maxlen = 1, 32, 2, 1, 16, 32, 32, 32
@@ -197,62 +248,48 @@ def write_cohere(path, quant):
               "<|startofcontext|>", "<|verbatim|>", "<|clean|>", "<|unklang|>", "<|en|>", "<|ja|>",
               "<0xC3>", "<0xA9>", "<0xFF>", "▁"] + [f"▁w{i}" for i in range(Vc - 16)]
     tmeta = [0xFFFF] * 12 + [0x01C3, 0x01A9, 0x01FF, 0x0000] + [0x0000] * (Vc - 16)
-    blobs, entries, off = [], [], 0
-
-    def add(b):
-        nonlocal off
-        off = (off + 63) & ~63
-        blobs.append((off, b)); s = off; off += len(b); return s
-
-    for name, a, q in T:
-        sh = shape_of(a)
-        if q and quant == "f16":
-            f = flat(a); o1 = add(struct.pack(f"<{len(f)}e", *f))
-            entries.append((name, 4, sh, 0, o1, 2 * len(f), 0, 0))
-        elif q and quant != "f32":
-            n, k = sh
-            if quant == "q8" or q == "q8":
-                qv, sc = [], []
-                for r in a:
-                    s = max(abs(x) for x in r) / 127 or 1.0
-                    sc.append(s); qv += [max(-127, min(127, round(x / s))) for x in r]
-                o1 = add(struct.pack(f"<{n * k}b", *qv)); o2 = add(struct.pack(f"<{n}f", *sc))
-                entries.append((name, 1, sh, k, o1, n * k, o2, 4 * n))
-            else:
-                G = 16; qv, sc = [], []
-                for r in a:
-                    for g in range(k // G):
-                        grp = r[g * G:(g + 1) * G]
-                        s = struct.unpack("<e", struct.pack("<e", max(abs(x) for x in grp) / 7 or 1e-3))[0]
-                        sc.append(s); qv += [max(-8, min(7, round(x / s))) for x in grp]
-                packed = bytes(((qv[2 * i] & 15) | ((qv[2 * i + 1] & 15) << 4)) for i in range(len(qv) // 2))
-                o1 = add(packed); o2 = add(struct.pack(f"<{len(sc)}e", *sc))
-                entries.append((name, 2, sh, G, o1, len(packed), o2, 2 * len(sc)))
-        else:
-            f = flat(a); o1 = add(struct.pack(f"<{len(f)}f", *f))
-            entries.append((name, 0, sh, 0, o1, 4 * len(f), 0, 0))
     vb = b"\0".join(t.encode("utf-8") for t in cvocab) + b"\0"
-    o1 = add(vb); entries.append(("vocab", 3, (len(vb),), 0, o1, len(vb), 0, 0))
-    tm = struct.pack(f"<{Vc}H", *tmeta)
-    o1 = add(tm); entries.append(("tok.meta", 3, (len(tm),), 0, o1, len(tm), 0, 0))
     cb = struct.pack("<30I4fI", 1, 1, Le, de, He, dke, dffe, ksz, Cc, nmel, 512, 160, 400,
                      Ld, dd, Hd, Hkv, dkd, dffd, Vc, maxlen,
                      3, 4, 2, 15, 6, 5, 7, 8, 9, 2.44140625e-10, 2.44140625e-10, 10000.0, 10000.0, 2)
     cb += struct.pack("<4sI4sI", b"en\0\0", 10, b"ja\0\0", 11)
-    o1 = add(cb); entries.append(("cohere.cfg", 3, (len(cb),), 0, o1, len(cb), 0, 0))
-    hp = [Le, de, He, dffe, ksz, nmel, 512, 160, 400, Vc, Cc, Ld, dd, Hd, Hkv, dffd]
-    hdr = struct.pack("<4sII16I", b"TSTT", 3, len(entries), *hp)
-    base = (len(hdr) + 128 * len(entries) + 63) & ~63
-    with open(path, "wb") as fh:
-        fh.write(hdr)
-        for name, dt, sh, G, a1, n1, a2, n2 in entries:
-            s4 = list(sh) + [1] * (4 - len(sh))
-            fh.write(struct.pack("<64sII4IIIQQQQ", name.encode(), dt, len(sh), *s4, G, 0, base + a1, n1, (base + a2) if n2 else 0, n2))
-        fh.write(b"\0" * (base - fh.tell()))
-        for s, b in blobs:
-            fh.write(b"\0" * (base + s - fh.tell())); fh.write(b)
+    serialize(path, 3, quant, T, [("vocab", vb), ("tok.meta", struct.pack(f"<{Vc}H", *tmeta)), ("cohere.cfg", cb)],
+              [Le, de, He, dffe, ksz, nmel, 512, 160, 400, Vc, Cc, Ld, dd, Hd, Hkv, dffd])
+
+def write_whisper(path, quant):
+    """Whisper layout (tools/convert_whisper.py) with a 2 s window: T_enc = 100 instead of 1500."""
+    Le, dm, Hw, ff, nmel, Tw, Ld, nctx, Vw = 2, 32, 2, 48, 16, 100, 2, 40, 48
+    T = [("fe.window", [0.5 - 0.5 * math.cos(2 * math.pi * i / 400) for i in range(400)], False)]
+    fb = [[max(0.0, 1.0 - abs(j - 2 - 12 * m) / 8) for j in range(201)] for m in range(nmel)]
+    T.append(("fe.fb", fb, False))
+    def lin(n, N, K, a=0.3, bias=True):
+        T.append((n + ".w", mat(N, K, a), True))
+        if bias: T.append((n + ".b", vec(N), False))
+    def ln(n): T.append((n + ".g", vec(dm, 0.1, 1.0), False)); T.append((n + ".b", vec(dm), False))
+    lin("sub.c1", dm, 3 * nmel); lin("sub.c2", dm, 3 * dm)
+    T.append(("e.pos", mat(Tw, dm), False)); T.append(("d.pos", mat(nctx, dm), False))
+    ln("e.ln"); ln("d.ln")
+    for side, n, atts in (("e", Le, "s"), ("d", Ld, "sx")):
+        for i in range(n):
+            o = f"{side}{i}."
+            for a in atts:
+                ln(o + a + ".ln")
+                for p in "qkvo": lin(o + a + "." + p, dm, dm, bias=p != "k")
+            ln(o + "m.ln"); lin(o + "m.up", ff, dm); lin(o + "m.down", dm, ff)
+    T.append(("d.emb.w", mat(Vw, dm), "q8"))
+    # 0..31 text (with NUL, split UTF-8, invalid and long tokens), 32 eot, 33 sot, 34-35 languages, 36 translate,
+    # 37 transcribe, 38 nospeech, 39 notimestamps, 40.. timestamps
+    toks = [b" ", b"a", b"b\0c", b"\xc3", b"\xa9", b"\xff", b"\xe2\x82", b"\xac", b"x" * 255, b""] + [f" w{i}".encode() for i in range(22)]
+    toks += [b""] * (Vw - len(toks))
+    cfg = struct.pack("<29I", 1, 1, Le, dm, Hw, ff, nmel, 400, 160, 400, Tw, Ld, Hw, ff, nctx, Vw, 1,
+                      33, 32, 37, 36, 38, 39, 40, 20, 2, 8, 2, 0)
+    cfg += struct.pack("<4sI4sI", b"en", 34, b"ja", 35) + struct.pack("<10I", 11, 33, 34, 35, 36, 37, 38, 12, 0, 32)
+    serialize(path, 4, quant, T, [("tok.bytes", b"".join(bytes([len(t)]) + t for t in toks)), ("whisper.cfg", cfg)],
+              [Le, dm, Hw, ff, 0, nmel, 400, 160, 400, Vw, Tw, Ld, Hw, ff, nctx, 0])
 
 
 for q in ("f32", "q8", "q4", "f16"):
     write_cohere(os.path.join(out, f"tinycohere.{q}.tstt"), q)
-print(f"wrote {out}/tiny*, tinyfc*, tinytdt*, and tinycohere.{{f32,q8,q4,f16}}.tstt")
+for q in ("f32", "q8", "q4", "f16"):
+    write_whisper(os.path.join(out, f"tinywhisper.{q}.tstt"), q)
+print(f"wrote {out}/tiny*, tinyfc*, tinytdt*, tinycohere* and tinywhisper.{{f32,q8,q4,f16}}.tstt")

@@ -99,22 +99,6 @@ static size_t flush_byte_buf(const uint8_t *buf, size_t len, int keep_tail, char
     return i;
 }
 
-/* Back up length n so out[0..n-1] never ends mid-UTF-8 codepoint. */
-static size_t utf8_safe_trim_end(const char *out, size_t n) {
-    if (n == 0) return 0;
-    size_t i = n;
-    while (i > 0 && ((unsigned char)out[i - 1] & 0xC0) == 0x80) i--;
-    if (i == 0) return 0;
-    const unsigned char lead = (unsigned char)out[i - 1];
-    size_t need = 1;
-    if (lead < 0x80) need = 1;
-    else if ((lead & 0xE0) == 0xC0) need = 2;
-    else if ((lead & 0xF0) == 0xE0) need = 3;
-    else if ((lead & 0xF8) == 0xF0) need = 4;
-    else return i - 1;
-    return (n - (i - 1) == need) ? n : (i - 1);
-}
-
 /* CJK script check for auto-language chunk joining (matches processing_cohere_asr_v2.py). */
 static int is_cjk_text(const char *s) {
     int cjk = 0, total = 0;

@@ -67,9 +67,11 @@ pp = cfg["preprocessor"]  # front-end constants the engine implements (frontend.
 assert (pp["features"], pp["n_fft"], pp["window_size"], pp["window_stride"], pp["normalize"], pp.get("frame_splicing", 1)) \
     in ((80, 512, 0.025, 0.01, "per_feature", 1), (128, 512, 0.025, 0.01, "per_feature", 1)), "unsupported preprocessor"
 NMEL = pp["features"]
-HYB = "aux_ctc" in cfg  # hybrid transducer + CTC: the CTC head lives in ctc_decoder.*
-vocab = list((cfg["aux_ctc"]["decoder"] if HYB else cfg["decoder"])["vocabulary"])
-if HYB and not vocab: vocab = list(cfg["joint"]["vocabulary"])  # TDT-only checkpoints leave the aux_ctc vocabulary empty
+TRANS = "joint" in cfg  # transducer (TDT): cfg["decoder"] is the prediction net; a CTC head, if any, is ctc_decoder.*
+if TRANS:  # aux_ctc's vocabulary, else the joint's (TDT-only checkpoints leave it empty or drop aux_ctc)
+    vocab = list(((cfg.get("aux_ctc") or {}).get("decoder") or {}).get("vocabulary") or cfg["joint"]["vocabulary"])
+else:
+    vocab = list(cfg["decoder"]["vocabulary"])
 keep = [s for s in args.keep_f32.split(",") if s]
 keep8 = [s for s in args.keep_q8.split(",") if s]
 
@@ -132,17 +134,17 @@ for i in range(L):
     put(o + "conv.dw.b", (dwb - g("conv.batch_norm.running_mean")) * s + g("conv.batch_norm.bias"))
     lin(o + "conv.pw2", "conv.pointwise_conv2")
     norm(o + "out.ln", "norm_out", False)
-hd = "ctc_decoder." if HYB else "decoder."
+hd = "ctc_decoder." if TRANS else "decoder."
 if hd + "decoder_layers.0.weight" in sd:
     put("dec.w", sd[hd + "decoder_layers.0.weight"].reshape(len(vocab) + 1, d), True)
     put("dec.b", sd[hd + "decoder_layers.0.bias"])
 else:
-    assert HYB and args.tdt, "no CTC head in this checkpoint: it needs --tdt"
+    assert TRANS and args.tdt, "no CTC head in this checkpoint: it needs --tdt"
     print("no CTC head in this checkpoint: TDT only")
 
 TDT_H = TDT_J = 0
 if args.tdt:
-    assert HYB and "joint" in cfg, "--tdt needs a hybrid TDT/CTC checkpoint"
+    assert TRANS, "--tdt needs a TDT checkpoint"
     jc, pc = cfg["joint"], cfg["decoder"]["prednet"]
     assert list(jc["vocabulary"]) == vocab and cfg["decoder"].get("blank_as_pad", True)
     NL = pc.get("pred_rnn_layers", 1)
@@ -150,6 +152,7 @@ if args.tdt:
     durs = [int(x) for x in cfg["decoding"]["durations"]]
     assert durs == list(cfg["model_defaults"].get("tdt_durations", durs)) and all(0 <= x <= 255 for x in durs)
     msym = int(cfg["decoding"]["greedy"]["max_symbols"])
+    assert 1 <= msym <= 255 and 1 <= len(durs) <= 16, "tdt.cfg out of range (engine: max_symbols 1..255, 1..16 durations)"
     TDT_H, TDT_J = pc["pred_hidden"], jc["jointnet"]["joint_hidden"]
     V1 = len(vocab) + 1
     emb = sd["decoder.prediction.embed.weight"].astype(np.float64)        # (V+1, H); row V (blank) is the zero pad
@@ -196,6 +199,8 @@ def q4(W, G, name=""):
 
 HESS = {}
 if args.gptq and args.quant == "q4":
+    if NMEL != 80 or "dec.w" not in T or (args.tdt and NL != 1):  # ref/conformer_ref.py models the 80-mel CTC models only
+        raise SystemExit("--gptq supports 80-mel models with a CTC head and a 1-layer LSTM (not Parakeet 0.6B)")
     import sys as _s, os as _o
     _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))
     import gptq as GP

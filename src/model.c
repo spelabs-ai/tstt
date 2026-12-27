@@ -579,6 +579,9 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
 #endif
     m->no_ctc = m->tH && !find(m, "dec.w"); /* TDT-only checkpoints (e.g. parakeet-tdt-0.6b) have no CTC head */
     if (m->no_ctc && (flags & TSTT_FLAG_CTC)) fail(m, "this model has no CTC head (TDT only)");
+#ifdef TSTT_NO_TDT
+    if (m->no_ctc) fail(m, "this model has no CTC head and TDT decoding is not built in");
+#endif
     if (!m->no_ctc) m->dec = LIN(m, "dec", V, d);
     m->no_wsum = 0;
     for (int i = 0; i < m->n_layers && !m->err; i++) {
@@ -611,7 +614,6 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
 #else
     m->tdt = m->tH && !(flags & TSTT_FLAG_CTC);
 #endif
-    if (!m->tdt && m->no_ctc) { LOG_ERR("tstt: this model has no CTC head and TDT decoding is not built in\n"); tstt_free(m); return NULL; }
     m->attn_q8 = m->quantized && !(flags & TSTT_FLAG_F32_ATTENTION);
     m->ffn_fused = 1;
     for (int i = 0; i < m->n_layers; i++)
@@ -1114,7 +1116,8 @@ static void head_block(const tstt_model *m, tstt_ctx *c, const work_t *w, const 
 typedef struct { const tstt_model *m; tstt_state *st; const layer_t *l; const work_t *w; int T, nblk; } attjob_t;
 
 #ifndef POS_CACHE_BYTES
-#define POS_CACHE_BYTES (16u << 20) /* position-row cache limit: T up to ~800 frames (64 s) for the 110M model */
+#define POS_CACHE_BYTES (16u << 20) /* position-row cache limit: T up to ~800 frames (64 s) on the 110M model,
+                                     * ~320 (25 s) on the 0.6B */
 #endif
 typedef struct { const tstt_model *m; tstt_state *st; const work_t *w; int P, li; } pcjob_t;
 static void pc_head(void *a, int hd, int th) {
@@ -1240,6 +1243,22 @@ static void mel_task(void *a, int task, int th) {
 }
 
 /* ------------------------------------------------------------------ decoding */
+/* Back up length n so out[0..n-1] never ends mid-UTF-8 codepoint. */
+static size_t utf8_safe_trim_end(const char *out, size_t n) {
+    if (n == 0) return 0;
+    size_t i = n;
+    while (i > 0 && ((unsigned char)out[i - 1] & 0xC0) == 0x80) i--;
+    if (i == 0) return 0;
+    const unsigned char lead = (unsigned char)out[i - 1];
+    size_t need = 1;
+    if (lead < 0x80) need = 1;
+    else if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    else return i - 1;
+    return (n - (i - 1) == need) ? n : (i - 1);
+}
+
 /* Append one SentencePiece piece: U+2581 is a word boundary (a space, except at the start). */
 static void put_piece(const char *pc, char *out, size_t out_cap, size_t *n) {
     for (; *pc && *n + 1 < out_cap; pc++) {
@@ -1619,6 +1638,7 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         }
         PE(8);
     }
+    if (out_cap && n + 1 >= out_cap) n = utf8_safe_trim_end(out, n); /* a full buffer may end mid-character */
     while (n > 0 && out[n - 1] == ' ') n--;
     if (out_cap) out[n] = 0;
     if (st->err) {
@@ -1821,12 +1841,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
         free(texts);
     }
     free(spans);
-#ifdef TSTT_COHERE
-    if (m->cohere && pos > 0) pos = utf8_safe_trim_end(out, pos);
-#endif
-#ifdef TSTT_WHISPER
-    if (m->whisper && pos > 0) pos = utf8_safe_trim_end(out, pos);
-#endif
+    if (out_cap && pos + 1 >= out_cap) pos = utf8_safe_trim_end(out, pos); /* join_texts cut a character */
     if (out_cap) out[pos < out_cap ? pos : out_cap - 1] = 0;
     return err ? -1 : (int)pos;
 }

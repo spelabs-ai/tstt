@@ -50,7 +50,7 @@ void tstt_free(tstt_model *m);
 #define TSTT_MAX_SAMPLES (16000 * 3600)
 
 /* Transcribe 16 kHz mono float samples in [-1, 1]. Writes a NUL-terminated UTF-8 transcript (lowercase English for
- * Conformer-CTC/TDT models; punctuated multilingual text for Cohere Transcribe 2 models).
+ * Conformer-CTC models such as Tiny; punctuated text for Parakeet TDT, Cohere Transcribe 2 and Whisper models).
  * Returns the transcript byte length (0 = nothing recognized, including audio too short to produce a frame), or -1 on
  * error: NULL model, n_samples < 0 or > TSTT_MAX_SAMPLES, NaN/Inf samples, or out of memory.
  * tstt_transcribe uses the model's default state (not thread-safe); for concurrent sessions on one shared immutable
@@ -97,7 +97,7 @@ int tstt_set_mode(tstt_model *m, const char *mode);
 int tstt_set_task(tstt_model *m, const char *task);
 
 /* Debug: if set, intermediate activations are written as raw float32 files into this directory
- * (mel.f32 [T][80], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */
+ * (mel.f32 [T][n_mel], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */
 void tstt_set_dump_dir(tstt_model *m, const char *dir);
 const char *tstt_info(const tstt_model *m); /* human readable summary */
 /* Heap the model keeps between utterances: the work arena (grown to the longest utterance so far) and the int8

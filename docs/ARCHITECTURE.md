@@ -6,7 +6,7 @@ beyond libc and libm.
 
 ```mermaid
 flowchart LR
-    A["16 kHz audio"] --> B["log-mel front end<br/>(80-bin NeMo or 128-bin Cohere)"]
+    A["16 kHz audio"] --> B["log-mel front end<br/>(80/128-bin NeMo or 128-bin Cohere)"]
     B --> C["subsampling<br/>×4 conv or ×8 depthwise"]
     C --> D["Conformer / FastConformer blocks<br/>int8 GEMMs, int8 attention"]
     D --> E{"decoder"}
@@ -30,7 +30,7 @@ src/cohere.inc    Cohere Transcribe 2 (v3) loader, RoPE + QK-Norm + SwiGLU encod
 src/whisper.inc   OpenAI Whisper (v4) loader, encoder, decoder and greedy decoding rules (included when -DTSTT_WHISPER is
                   set: native builds; not in any WASM build yet)
 src/seq2seq.inc   helpers shared by the two encoder-decoder models: tied embedding lookup, strict UTF-8 output
-src/frontend.c    log-mel front ends: 80-bin NeMo, 128-bin Cohere Slaney, 80/128-bin Whisper (own real FFTs)
+src/frontend.c    log-mel front ends: 80/128-bin NeMo, 128-bin Cohere Slaney, 80/128-bin Whisper (own real FFTs)
 src/kernels.c     every hot loop: f32 / f16 / int8 GEMM, activation quantization, LayerNorm, softmax, SiLU, GLU,
                   depthwise and subsampling convolutions, int4 unpack, LSTM cell; written once over simd.h and
                   compiled once per instruction set. Shared parts: kernels_panel.inc (GELU, the packed attention
@@ -103,7 +103,8 @@ can differ by a word between CPU families, at the same accuracy.
 
 ## Inference
 
-- **Front end.** 80-bin log-mel (n_fft 512, window 400, hop 160, per-utterance normalization) for NeMo models, or
+- **Front end.** 80- or 128-bin log-mel (n_fft 512, window 400, hop 160, reflect padding, per-utterance normalization)
+  for NeMo models, as NeMo 2.4 and earlier compute it (NeMo 2.5 moved to zero padding and one frame fewer), or
   128-bin constant-zero-padded Slaney log-mel for Cohere v3 models.
 - **Subsampling.** Conformer `striding` (two 3×3 stride-2 convolutions, ×4) or FastConformer `dw_striding` (×8,
   depthwise + pointwise), computed in strips of 8 output frames (16 for Cohere) so the full-resolution feature map is
@@ -114,7 +115,7 @@ can differ by a word between CPU families, at the same accuracy.
   fused: Q/K/V share one quantization, FFN linear1 → SiLU → quantize runs in strips, residual adds happen in the GEMM
   epilogue.
 - **Decoding.** Greedy CTC, greedy TDT following NeMo (token and duration argmax per joint step; 4-frame batched joint
-  GEMM when threaded), or Cohere's 4-layer GQA self-attention + MHA cross-attention Transformer decoder (offline-fused
+  GEMM when threaded; a prediction LSTM of up to 4 layers), or Cohere's 4-layer GQA self-attention + MHA cross-attention Transformer decoder (offline-fused
   cross-KV projections, batched 6-token prompt prefill, tied LM head, UTF-8 byte-fallback reconstruction, CJK space
   handling). Cohere decoding adds a punctuation guard: after 96 tokens with no punctuation (or a stop after 24), it
   rewinds to the step in that run where a mark scored best, emits it there and decodes on, which pulls the model out of

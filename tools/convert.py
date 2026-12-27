@@ -1,6 +1,7 @@
 """Convert a NeMo Conformer-CTC checkpoint into a single flat .tstt file for the C engine.
 Supported: stt_en_conformer_ctc_small ('striding' x4 subsampling) and FastConformer ('dw_striding' x8, e.g.
-parakeet-tdt_ctc-110m: its auxiliary CTC head always, and with --tdt also its TDT head).
+parakeet-tdt_ctc-110m: its auxiliary CTC head always, and with --tdt also its TDT head; parakeet-tdt-0.6b-v2/v3:
+128 mel bins, no layer biases, 2-layer prediction LSTM and no CTC head, so --tdt is required).
 
   python tools/convert.py models/nemo out.tstt --quant f32|f16|q8|q4 [--group 32] [--fold-ln] [--tdt]
 
@@ -17,10 +18,13 @@ dtype 0 = f32; 1 = i8 (row-major [N][K], f32 scale per (row, group of `group` al
 hparams[11] = subsampling conv channels C, hparams[13] = subsampling type (0 striding x4, C == d; 1 dw_striding x8).
 Version 1: CTC head only, hparams[14] = hparams[15] = 0. Version 2 (--tdt, hybrid TDT/CTC checkpoints): also a TDT head,
 hparams[14] = prediction-network hidden size H, hparams[15] = joint hidden size J, and the tensors
-  tdt.cfg   bytes [max_symbols, n_durations, durations...]   (greedy decoding settings from the checkpoint config)
+  tdt.cfg   bytes [max_symbols, n_durations, durations..., (n_lstm)]   (greedy decoding settings from the checkpoint
+                       config; the LSTM layer count byte is written only when it is not 1)
   tdt.gx    [V+1][4H]  embedding @ W_ih^T + b_ih + b_hh: LSTM input-gate pre-activations per previous token (row V,
                        the blank/padding row, is the start-of-sequence input: zero embedding -> biases only)
   tdt.whh.w [4H][H]    LSTM recurrent weights (gate order i, f, g, o as PyTorch)
+  tdt.l<i>.{w,b} [4H][2H], [4H]   LSTM layer i >= 1: [W_ih | W_hh] on [h_{i-1}; h_i], b_ih + b_hh
+A checkpoint without a CTC head (TDT only) has no dec.{w,b}; the engine then decodes with TDT only.
   tdt.pred.{w,b} [J][H], tdt.enc.{w,b} [J][d], tdt.out.{w,b} [V+1+n_durations][J]   (joint network)
 The TDT matrices are int8 per-channel in q8 and q4 files (they are small and run with one row at a time).
 The version-1 output is unchanged by the TDT support (byte-identical files without --tdt).
@@ -61,9 +65,11 @@ assert e.get("conv_norm_type", "batch_norm") == "batch_norm" and not e.get("caus
 C = e["subsampling_conv_channels"] if SUBT else d
 pp = cfg["preprocessor"]  # front-end constants the engine implements (frontend.c)
 assert (pp["features"], pp["n_fft"], pp["window_size"], pp["window_stride"], pp["normalize"], pp.get("frame_splicing", 1)) \
-    == (80, 512, 0.025, 0.01, "per_feature", 1), "unsupported preprocessor"
+    in ((80, 512, 0.025, 0.01, "per_feature", 1), (128, 512, 0.025, 0.01, "per_feature", 1)), "unsupported preprocessor"
+NMEL = pp["features"]
 HYB = "aux_ctc" in cfg  # hybrid transducer + CTC: the CTC head lives in ctc_decoder.*
 vocab = list((cfg["aux_ctc"]["decoder"] if HYB else cfg["decoder"])["vocabulary"])
+if HYB and not vocab: vocab = list(cfg["joint"]["vocabulary"])  # TDT-only checkpoints leave the aux_ctc vocabulary empty
 keep = [s for s in args.keep_f32.split(",") if s]
 keep8 = [s for s in args.keep_q8.split(",") if s]
 
@@ -71,7 +77,7 @@ T = {}  # name -> (array, quantizable)
 def put(name, a, q=False): T[name] = (np.ascontiguousarray(a, dtype=np.float32), q)
 
 put("fe.window", sd["preprocessor.featurizer.window"])
-put("fe.fb", sd["preprocessor.featurizer.fb"][0])                      # (80, 257)
+put("fe.fb", sd["preprocessor.featurizer.fb"][0])                      # (NMEL, 257)
 pre = "encoder.pre_encode."
 put("sub.conv0.w", sd[pre + "conv.0.weight"].reshape(C, 9).T)  # stored [kh*3+kw][c]
 put("sub.conv0.b", sd[pre + "conv.0.bias"])
@@ -87,7 +93,7 @@ else:  # two [depthwise 3x3 stride 2 -> pointwise 1x1 -> ReLU] stages
         put(f"sub.pw{o}.b", sd[pre + f"conv.{pw}.bias"])
 xs = math.sqrt(d) if e.get("xscaling", True) else 1.0
 # NeMo flattens (c, f') as c*F'+f'; engine produces [f'][c], so permute input index to f'*C+c
-Fq = 80 // (4, 8)[SUBT]
+Fq = NMEL // (4, 8)[SUBT]
 put("sub.out.w", (sd[pre + "out.weight"] * xs).reshape(d, C, Fq).transpose(0, 2, 1).reshape(d, Fq * C), True)
 put("sub.out.b", sd[pre + "out.bias"] * xs)
 
@@ -99,7 +105,7 @@ for i in range(L):
     g = lambda n: sd[p + n]
     def lin(dst, src, ln=None, scale=1.0, bias=True):
         W = g(src + ".weight"); W = W.reshape(W.shape[0], -1) * scale
-        b = (g(src + ".bias") * scale) if bias else np.zeros(W.shape[0], np.float32)
+        b = (g(src + ".bias") * scale) if bias and p + src + ".bias" in sd else np.zeros(W.shape[0], np.float32)  # use_bias: false
         if ln is not None and args.fold_ln:
             W, b = ln_fold(W, b, g(ln + ".weight"), g(ln + ".bias"))
         put(dst + ".w", W, True); put(dst + ".b", b)
@@ -122,19 +128,25 @@ for i in range(L):
     lin(o + "conv.pw1", "conv.pointwise_conv1", ln="norm_conv")
     s = g("conv.batch_norm.weight") / np.sqrt(g("conv.batch_norm.running_var") + 1e-5)
     put(o + "conv.dw.w", (g("conv.depthwise_conv.weight").reshape(d, K) * s[:, None]).T)  # stored [k][c]
-    put(o + "conv.dw.b", (g("conv.depthwise_conv.bias") - g("conv.batch_norm.running_mean")) * s + g("conv.batch_norm.bias"))
+    dwb = g("conv.depthwise_conv.bias") if p + "conv.depthwise_conv.bias" in sd else 0.0
+    put(o + "conv.dw.b", (dwb - g("conv.batch_norm.running_mean")) * s + g("conv.batch_norm.bias"))
     lin(o + "conv.pw2", "conv.pointwise_conv2")
     norm(o + "out.ln", "norm_out", False)
 hd = "ctc_decoder." if HYB else "decoder."
-put("dec.w", sd[hd + "decoder_layers.0.weight"].reshape(len(vocab) + 1, d), True)
-put("dec.b", sd[hd + "decoder_layers.0.bias"])
+if hd + "decoder_layers.0.weight" in sd:
+    put("dec.w", sd[hd + "decoder_layers.0.weight"].reshape(len(vocab) + 1, d), True)
+    put("dec.b", sd[hd + "decoder_layers.0.bias"])
+else:
+    assert HYB and args.tdt, "no CTC head in this checkpoint: it needs --tdt"
+    print("no CTC head in this checkpoint: TDT only")
 
 TDT_H = TDT_J = 0
 if args.tdt:
     assert HYB and "joint" in cfg, "--tdt needs a hybrid TDT/CTC checkpoint"
     jc, pc = cfg["joint"], cfg["decoder"]["prednet"]
     assert list(jc["vocabulary"]) == vocab and cfg["decoder"].get("blank_as_pad", True)
-    assert pc.get("pred_rnn_layers", 1) == 1 and jc["jointnet"]["activation"] == "relu" and cfg["decoding"]["model_type"] == "tdt"
+    NL = pc.get("pred_rnn_layers", 1)
+    assert 1 <= NL <= 4 and jc["jointnet"]["activation"] == "relu" and cfg["decoding"]["model_type"] == "tdt"
     durs = [int(x) for x in cfg["decoding"]["durations"]]
     assert durs == list(cfg["model_defaults"].get("tdt_durations", durs)) and all(0 <= x <= 255 for x in durs)
     msym = int(cfg["decoding"]["greedy"]["max_symbols"])
@@ -146,6 +158,10 @@ if args.tdt:
     gx = emb @ sd[lstm + "weight_ih_l0"].astype(np.float64).T + sd[lstm + "bias_ih_l0"] + sd[lstm + "bias_hh_l0"]
     put("tdt.gx", gx, True)
     put("tdt.whh.w", sd[lstm + "weight_hh_l0"], True)
+    for i in range(1, NL):
+        put(f"tdt.l{i}.w", np.concatenate([sd[lstm + f"weight_ih_l{i}"], sd[lstm + f"weight_hh_l{i}"]], 1), True)
+        put(f"tdt.l{i}.b", sd[lstm + f"bias_ih_l{i}"] + sd[lstm + f"bias_hh_l{i}"])
+    assert lstm + f"weight_ih_l{NL}" not in sd
     for dst, src in (("pred", "pred"), ("enc", "enc"), ("out", "joint_net.2")):
         put(f"tdt.{dst}.w", sd[f"joint.{src}.weight"], True); put(f"tdt.{dst}.b", sd[f"joint.{src}.bias"])
     assert T["tdt.out.w"][0].shape == (V1 + len(durs), TDT_J)
@@ -196,7 +212,7 @@ def q4_any(name, W, G):
     return q4(W, G, name)
 
 # ------------------------------------------------------------------ write
-hp = [L, d, H, e["ff_expansion_factor"] * d, K, 80, 512, 160, 400, len(vocab), len(vocab), C,
+hp = [L, d, H, e["ff_expansion_factor"] * d, K, NMEL, 512, 160, 400, len(vocab), len(vocab), C,
       1 if args.fold_ln else 0, SUBT, TDT_H, TDT_J]
 entries, blobs = [], []
 off = 0
@@ -225,7 +241,7 @@ for name, (a, quant) in T.items():
 vb = b"\0".join(t.encode() for t in vocab) + b"\0"
 o1 = add_blob(vb); entries.append(("vocab", 3, (len(vb),), 0, o1, len(vb), 0, 0))
 if args.tdt:
-    cb = bytes([msym, len(durs)] + durs)
+    cb = bytes([msym, len(durs)] + durs + ([NL] if NL != 1 else []))
     o1 = add_blob(cb); entries.append(("tdt.cfg", 3, (len(cb),), 0, o1, len(cb), 0, 0))
 
 hdr = struct.pack("<4sII16I", b"TSTT", 2 if args.tdt else 1, len(entries), *hp)

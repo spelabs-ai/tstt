@@ -109,6 +109,22 @@ AMD EPYC Turin, 8 cores, AVX-512; whisper.cpp's faster of f16 and Q8_0 for time,
 is 3.1 to 5.0× faster. On an Apple M2 with 4 threads tstt's CPU run beats whisper.cpp on the M2's GPU (Metal): base, 20
 clips, 2.84 s against 3.55 s. Details, every thread count and the caveats: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#whisper-openai)**.
 
+### Parakeet TDT 0.6B (NVIDIA): v2 English, v3 25 languages
+
+The same `nvidia/parakeet-tdt-0.6b-v2` checkpoint in four engines, 8-bit weights, greedy TDT, compute time without load:
+
+| Engine | 5 min of audio, 8 threads | 20 clips, 1 thread | Peak memory (5 min) |
+|---|---:|---:|---:|
+| **tstt** | **3.9 s** | **6.6 s** | **973 MiB** |
+| transcribe.cpp 0.6.0 (ggml) | 11.8 s (3.0×) | 37.4 s (5.7×) | 2,372 MiB |
+| parakeet.cpp (ggml) | 29.4 s (7.6×) | 38.7 s (5.8×) | 5,972 MiB |
+| ONNX Runtime 1.28.2 (sherpa-onnx) | 32.3 s (8.4×) | 16.0 s (2.4×) | 3,831 MiB |
+
+AMD EPYC Turin, 8 cores, AVX-512; best of 3 to 8 runs. All four engines score the same on these files (WER 0.24% on the
+20 clips). On full LibriSpeech tstt scores 1.63% / 3.20% (test-clean / other) for v2 and 1.93% / 3.55% for v3, against
+NVIDIA's 1.69% / 3.19% and 1.93% / 3.59%. Unquantized, tstt gives the same text as NeMo on 200 of 200 test clips.
+Details and the caveats: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#parakeet-tdt-06b-nvidia)**.
+
 ## Quick start
 
 You need a C compiler and `make`. Converting a model also needs Python 3.10+ (once).
@@ -297,6 +313,11 @@ and Vietnamese (`vi`), with automatic language detection (`--lang auto` or omit 
 the `.en` models) converts with `tools/convert_whisper.py`: 99 languages with detection, and `--task translate` for
 speech in any language to English text. Long files go through `--chunk`. MIT licence (OpenAI).
 
+**Parakeet TDT 0.6B.** [parakeet-tdt-0.6b-v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) (English) and
+[parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (25 European languages, detected
+automatically) convert with `tools/convert.py --tdt`: 600M parameters, 623 / 646 MB in int8, punctuation and capitals.
+CC-BY-4.0 (NVIDIA).
+
 **The source repository does not include the weights**: you download them from NVIDIA or Cohere and convert them
 yourself. The one exception is the [local app](#local-app) installer: its GitHub release carries the two converted
 NVIDIA int8 files (`tiny.q8.tstt`, `accurate.q8.tstt`) with NVIDIA's attribution and the CC-BY-4.0 notice
@@ -315,7 +336,7 @@ flowchart LR
     K["CPU check at load:<br/>NEON · dotprod · FP16<br/>AVX2 · AVX-VNNI · AVX-512"] -.-> C
 ```
 
-- **No framework.** A log-mel front end (80-bin NeMo and 128-bin Cohere), the Conformer / FastConformer encoders, and
+- **No framework.** A log-mel front end (80/128-bin NeMo and 128-bin Cohere), the Conformer / FastConformer encoders, and
   greedy CTC, TDT, or Transformer decoding, in plain C99. Cohere support is compiled in by default on native builds
   (`-DTSTT_COHERE`) and omitted from the default WASM library, so the browser binary does not grow by a byte; the web
   app loads a separate Cohere build only for its Best model.

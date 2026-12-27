@@ -24,7 +24,8 @@
 #define MAXL 32      /* max layers */
 #define MAX_KSZ 255  /* max depthwise kernel size */
 #define MAX_DUR 16   /* TDT: max number of duration outputs */
-#define NMEL 80      /* front-end constants the engine implements (frontend.c) */
+#define MAXLSTM 4    /* TDT: max prediction-network LSTM layers */
+#define NMEL_80 80   /* front-end constants the engine implements (frontend.c): 80 or TSTT_NMEL_MAX (128) mel bins */
 #define NFFT 512
 #define HOP 160
 #define WIN 400
@@ -67,7 +68,7 @@ typedef struct {
 
 struct tstt_model {
     /* hparams */
-    int n_layers, d, H, dff, ksz, n_vocab;
+    int n_layers, d, H, dff, ksz, n_vocab, nmel;
     int sub_type, C; /* subsampling: SUB_STRIDING (C == d) or SUB_DW_STRIDING; C = subsampling conv channels */
     /* options and derived state */
     int flags;
@@ -97,8 +98,10 @@ struct tstt_model {
     layer_t L[MAXL];
     const char **vocab;
     /* TDT head (format version 2): prediction LSTM with hidden size tH, joint with hidden size tJ. tdt = decode with it */
-    int tdt, tH, tJ, max_sym, n_dur, dur[MAX_DUR];
+    int tdt, tH, tJ, max_sym, n_dur, dur[MAX_DUR], n_lstm;
+    int no_ctc;               /* TDT-only file: no CTC head ("dec") */
     mat_t t_gx, t_whh;        /* [V+1][4H] input-gate table (embedding @ W_ih^T + biases), [4H][H] recurrent weights */
+    lin_t t_lstm[MAXLSTM];    /* layers 1..n_lstm-1: [4H][2H] = [W_ih | W_hh] on [h_below; h], bias b_ih + b_hh */
     lin_t t_pred, t_enc, t_out; /* joint: [J][H], [J][d], [V+1+n_dur][J] */
     /* default session state for tstt_transcribe() / tstt_set_threads(); immutable model can also be shared by
      * multiple independent tstt_state instances concurrently */
@@ -436,7 +439,8 @@ static TSTT_COLD ln_t LN(tstt_model *m, const char *prefix, int d, int required)
 }
 
 #ifndef TSTT_NO_TDT
-/* TDT head: shapes from the hyper-parameters; tdt.cfg = bytes [max_symbols, n_durations, durations...] */
+/* TDT head: shapes from the hyper-parameters; tdt.cfg = bytes [max_symbols, n_durations, durations..., (n_lstm)]
+ * (the LSTM layer count byte is present only when it is not 1) */
 static TSTT_COLD void load_tdt(tstt_model *m) {
     const int H = m->tH, J = m->tJ, V1 = m->n_vocab + 1;
     const tdir_t *c = find(m, "tdt.cfg");
@@ -444,13 +448,20 @@ static TSTT_COLD void load_tdt(tstt_model *m) {
     const uint8_t *cb = m->base + c->offset;
     m->max_sym = cb[0];
     m->n_dur = cb[1];
-    if (m->max_sym < 1 || m->n_dur < 1 || m->n_dur > MAX_DUR || c->nbytes != (uint64_t)m->n_dur + 2) {
-        fail(m, "tdt.cfg: bad max_symbols / durations");
+    m->n_lstm = m->n_dur >= 1 && c->nbytes == (uint64_t)m->n_dur + 3 ? cb[m->n_dur + 2] : 1;
+    if (m->max_sym < 1 || m->n_dur < 1 || m->n_dur > MAX_DUR || c->nbytes < (uint64_t)m->n_dur + 2 ||
+        c->nbytes > (uint64_t)m->n_dur + 3 || m->n_lstm < 1 || m->n_lstm > MAXLSTM) {
+        fail(m, "tdt.cfg: bad max_symbols / durations / LSTM layers");
         return;
     }
     for (int i = 0; i < m->n_dur; i++) m->dur[i] = cb[2 + i]; /* 0..255 frames */
     m->t_gx = MAT(m, "tdt.gx", V1, 4 * H);
     m->t_whh = MAT(m, "tdt.whh.w", 4 * H, H);
+    for (int i = 1; i < m->n_lstm; i++) {
+        char n[] = "tdt.l1";
+        n[5] = (char)('0' + i);
+        m->t_lstm[i] = LIN(m, n, 4 * H, 2 * H);
+    }
     m->t_pred = LIN(m, "tdt.pred", J, H);
     m->t_enc = LIN(m, "tdt.enc", J, m->d);
     m->t_out = LIN(m, "tdt.out", V1 + m->n_dur, J);
@@ -531,7 +542,7 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
         return m;
     }
     m->n_layers = (int)hp[0]; m->d = (int)hp[1]; m->H = (int)hp[2]; m->dff = (int)hp[3]; m->ksz = (int)hp[4];
-    m->n_vocab = (int)hp[9];
+    m->n_vocab = (int)hp[9]; m->nmel = (int)hp[5];
     m->sub_type = (int)hp[13]; m->C = (int)hp[11];
     m->tH = (int)hp[14]; m->tJ = (int)hp[15];
     /* version 1: CTC head only (hp[14] = hp[15] = 0); version 2: also a TDT head with hidden sizes hp[14], hp[15] */
@@ -541,7 +552,7 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
                      : hp[13] == SUB_DW_STRIDING && hp[11] >= 16 && hp[11] <= 4096 && hp[11] % 16 == 0;
     if (!sub_ok || !tdt_ok || hp[0] < 1 || hp[0] > MAXL || hp[1] < 4 || hp[1] > 4096 || hp[1] % 4 || hp[2] < 1 || hp[2] > hp[1] ||
         hp[1] % hp[2] || (hp[1] / hp[2]) % 4 || hp[3] < 4 || hp[3] > 65536 || hp[3] % 4 || hp[4] < 1 ||
-        hp[4] > MAX_KSZ || hp[4] % 2 == 0 || hp[9] < 1 || hp[9] > 65535 || hp[5] != NMEL || hp[6] != NFFT ||
+        hp[4] > MAX_KSZ || hp[4] % 2 == 0 || hp[9] < 1 || hp[9] > 65535 || (hp[5] != NMEL_80 && hp[5] != TSTT_NMEL_MAX) || hp[6] != NFFT ||
         hp[7] != HOP || hp[8] != WIN) {
         LOG_ERR("tstt: unsupported hparams\n");
         tstt_free(m);
@@ -552,21 +563,23 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
 
     const int d = m->d, dff = m->dff, V = m->n_vocab + 1, C = m->C;
     m->window = F32(m, "fe.window", WIN, 0);
-    m->fb = F32(m, "fe.fb", (uint64_t)NMEL * (NFFT / 2 + 1), 0);
+    m->fb = F32(m, "fe.fb", (uint64_t)m->nmel * (NFFT / 2 + 1), 0);
     load_conv0(m);
     if (m->sub_type == SUB_STRIDING) {
         m->c2 = LIN(m, "sub.conv2", d, 9 * d);
-        m->sub_out = LIN(m, "sub.out", d, NMEL / 4 * d);
+        m->sub_out = LIN(m, "sub.out", d, m->nmel / 4 * d);
     } else {
         load_dw_sub(m);
-        m->sub_out = LIN(m, "sub.out", d, NMEL / 8 * C);
+        m->sub_out = LIN(m, "sub.out", d, m->nmel / 8 * C);
     }
 #ifdef TSTT_NO_TDT
     m->no_wsum = 0;
 #else
     m->no_wsum = m->tH && !(flags & TSTT_FLAG_CTC); /* TDT decoding: the CTC head is not used */
 #endif
-    m->dec = LIN(m, "dec", V, d);
+    m->no_ctc = m->tH && !find(m, "dec.w"); /* TDT-only checkpoints (e.g. parakeet-tdt-0.6b) have no CTC head */
+    if (m->no_ctc && (flags & TSTT_FLAG_CTC)) fail(m, "this model has no CTC head (TDT only)");
+    if (!m->no_ctc) m->dec = LIN(m, "dec", V, d);
     m->no_wsum = 0;
     for (int i = 0; i < m->n_layers && !m->err; i++) {
         layer_t *l = &m->L[i];
@@ -598,6 +611,7 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
 #else
     m->tdt = m->tH && !(flags & TSTT_FLAG_CTC);
 #endif
+    if (!m->tdt && m->no_ctc) { LOG_ERR("tstt: this model has no CTC head and TDT decoding is not built in\n"); tstt_free(m); return NULL; }
     m->attn_q8 = m->quantized && !(flags & TSTT_FLAG_F32_ATTENTION);
     m->ffn_fused = 1;
     for (int i = 0; i < m->n_layers; i++)
@@ -618,7 +632,8 @@ static TSTT_COLD tstt_model *init(tstt_model *m, int flags) {
     else snprintf(wdesc, sizeof wdesc, "%s", m->n_i8 ? "int8 per-channel" : "f32");
     if (m->n_file_wsum) snprintf(wdesc + strlen(wdesc), sizeof wdesc - strlen(wdesc), " (row sums from file: %d)", m->n_file_wsum);
     char head[64];
-    if (m->tdt) snprintf(head, sizeof head, "tdt(pred=%d,joint=%d,durations=%d)", m->tH, m->tJ, m->n_dur);
+    if (m->tdt && m->n_lstm > 1) snprintf(head, sizeof head, "tdt(pred=%dx%d,joint=%d,durations=%d)", m->n_lstm, m->tH, m->tJ, m->n_dur);
+    else if (m->tdt) snprintf(head, sizeof head, "tdt(pred=%d,joint=%d,durations=%d)", m->tH, m->tJ, m->n_dur);
     else snprintf(head, sizeof head, "ctc%s", m->tH ? " (file also has tdt)" : "");
     snprintf(m->info, sizeof m->info, "%s L=%d d=%d H=%d ff=%d k=%d vocab=%d head=%s weights=%s%s attention=%s kernels=%s",
              m->sub_type == SUB_STRIDING ? "conformer" : "fastconformer", m->n_layers, m->d, m->H, m->dff, m->ksz, m->n_vocab, head, wdesc, (flags & TSTT_FLAG_DEQUANT) ? " (dequantized to f32)" : "",
@@ -865,10 +880,10 @@ static void silu_par(const tstt_model *m, tstt_state *st, float *x, int n) {
 
 /* conv0 (1->C, 3x3, stride 2, pad 1) + ReLU for one output time row t of the [t][f][c] activation (kernel table) */
 static void conv0_row(const tstt_model *m, const float *mel, int T, int t, float *o) {
-    m->k->conv0(mel, T, NMEL, t, m->C, m->c0_w, m->c0_b, 1, o);
+    m->k->conv0(mel, T, m->nmel, t, m->C, m->c0_w, m->c0_b, 1, o);
 }
 
-/* Conv2d(1->C,3x3,s2,p1)+ReLU, Conv2d(C->C,3x3,s2,p1)+ReLU, Linear(C*F2 -> d). mel [T][80] -> x [T2][d].
+/* Conv2d(1->C,3x3,s2,p1)+ReLU, Conv2d(C->C,3x3,s2,p1)+ReLU, Linear(C*F2 -> d). mel [T][nmel] -> x [T2][d].
  * Processed in chunks of CH output frames so only O(CH) rows of the large intermediate maps are ever live.
  * Scratch: a1 (conv0 rows of a chunk), col (im2col for conv2), a2 (conv2 out, [t][f][c]); sizes from sub_scratch. */
 #ifndef TSTT_SUB_CH
@@ -876,7 +891,7 @@ static void conv0_row(const tstt_model *m, const float *mel, int T, int t, float
 #endif
 #define SUB_CH TSTT_SUB_CH
 static void sub_scratch(const tstt_model *m, size_t sz[3]) {
-    const int C = m->C, F1 = (NMEL - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
+    const int C = m->C, F1 = (m->nmel - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
     if (m->sub_type == SUB_STRIDING) {
         sz[0] = sizeof(float) * (size_t)(2 * SUB_CH + 1) * F1 * C;
         sz[1] = sizeof(float) * (size_t)SUB_CH * F2 * 9 * C;
@@ -890,7 +905,7 @@ static void sub_scratch(const tstt_model *m, size_t sz[3]) {
 typedef struct { const tstt_model *m; const float *mel; int T, T1, r0; float *a1; int zero_outside; } c0job_t;
 static void conv0_rows(void *a, int i0, int i1) {
     const c0job_t *c = (const c0job_t *)a;
-    const int F1 = (NMEL - 1) / 2 + 1;
+    const int F1 = (c->m->nmel - 1) / 2 + 1;
     for (int r = i0; r < i1; r++)
         if (c->r0 + r >= 0 && c->r0 + r < c->T1) conv0_row(c->m, c->mel, c->T, c->r0 + r, c->a1 + (size_t)r * F1 * c->m->C);
         else if (c->zero_outside) memset(c->a1 + (size_t)r * F1 * c->m->C, 0, sizeof(float) * (size_t)F1 * c->m->C);
@@ -919,7 +934,7 @@ static void relu_rows(float *x, size_t n) { for (size_t i = 0; i < n; i++) x[i] 
  * Linear(F3*C -> d). Chunked like subsample(): SUB_CH output frames at a time; the stage-1/2 rows a chunk needs
  * (4n+3 and 2n+1 rows) are recomputed at chunk borders. Rows outside a stage's [0, T_stage) are zero padding. */
 static void subsample_dw(const tstt_model *m, tstt_state *st, const float *mel, int T, float *x, float *a1, float *col, float *a2) {
-    const int C = m->C, F1 = (NMEL - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
+    const int C = m->C, F1 = (m->nmel - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
     const int T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1, CH = SUB_CH;
     float *d2 = col, *p2 = col + (size_t)(2 * CH + 1) * F2 * C, *d3 = a2, *p3 = a2 + (size_t)CH * F3 * C;
     unsigned char ok2[2 * SUB_CH + 1], ok3[SUB_CH];
@@ -944,7 +959,7 @@ static void subsample_dw(const tstt_model *m, tstt_state *st, const float *mel, 
 }
 static void subsample(const tstt_model *m, tstt_state *st, const float *mel, int T, float *x, float *a1, float *col, float *a2) {
     if (m->sub_type == SUB_DW_STRIDING) { subsample_dw(m, st, mel, T, x, a1, col, a2); return; }
-    const int C = m->d, F0 = NMEL, F1 = (F0 - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1;
+    const int C = m->d, F0 = m->nmel, F1 = (F0 - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1;
     const int T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1;
     const int KC = 9 * C, CH = SUB_CH;
     for (int t0 = 0; t0 < T2; t0 += CH) {
@@ -1221,7 +1236,7 @@ typedef struct { const tstt_model *m; const float *audio; int L, Tm, chunk; floa
 static void mel_task(void *a, int task, int th) {
     const meljob_t *j = (const meljob_t *)a;
     const int t0 = task * j->chunk, t1 = t0 + j->chunk < j->Tm ? t0 + j->chunk : j->Tm;
-    tstt_mel_range_s(j->m->window, j->m->fb, j->audio, j->L, t0, t1, j->mel, j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
+    tstt_mel_range_s(j->m->window, j->m->fb, j->audio, j->L, j->m->nmel, t0, t1, j->mel, j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
 }
 
 /* ------------------------------------------------------------------ decoding */
@@ -1260,10 +1275,23 @@ static void tdt_stats(void) { fprintf(stderr, "[tdt] batches %ld rows %ld used %
 #define TDT_B 4
 #endif
 static size_t tdt_scratch(const tstt_model *m) {
-    return m->tdt ? (size_t)6 * m->tH + (1 + TDT_B) * (size_t)m->tJ + (size_t)TDT_B * (m->n_vocab + 1 + m->n_dur) : 0;
+    /* h [n_lstm][H], c [n_lstm][H], gates [4H], P [J], z [TDT_B][J], logits [TDT_B][V+1+n_dur] */
+    return m->tdt ? (size_t)(2 * m->n_lstm + 4) * m->tH + (1 + TDT_B) * (size_t)m->tJ + (size_t)TDT_B * (m->n_vocab + 1 + m->n_dur) : 0;
 }
 static float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
 
+static void lstm_cell(const tstt_model *m, const float *gates, float *c, float *h) {
+    const int H = m->tH;
+    if (m->flags & TSTT_FLAG_FAST_LSTM) m->k->lstm_cell(gates, c, h, H);
+    else for (int j = 0; j < H; j++) {
+        const float ig = sigmoidf(gates[j]), fg = sigmoidf(gates[H + j]), gg = tanhf(gates[2 * H + j]);
+        const float og = sigmoidf(gates[3 * H + j]);
+        c[j] = fg * c[j] + ig * gg;
+        h[j] = og * tanhf(c[j]);
+    }
+}
+/* One prediction-network step on token k: h, c are [n_lstm][H] (layer 0 first, so layer i reads [h_{i-1}; h_i] as one
+ * contiguous 2H vector); P = joint.pred(h of the last layer). */
 static void tdt_predict(const tstt_model *m, tstt_state *st, int k, float *h, float *c, float *gates, float *P) {
     const int H = m->tH, K4 = 4 * H;
     const mat_t *g = &m->t_gx;
@@ -1279,26 +1307,25 @@ static void tdt_predict(const tstt_model *m, tstt_state *st, int k, float *h, fl
         const float *sc = g->s + (size_t)k * (K4 / g->G);
         for (int i = 0; i < K4; i++) gates[i] += q[i] * sc[i / g->G];
     }
-    if (m->flags & TSTT_FLAG_FAST_LSTM) m->k->lstm_cell(gates, c, h, H);
-    else for (int j = 0; j < H; j++) {
-        const float ig = sigmoidf(gates[j]), fg = sigmoidf(gates[H + j]), gg = tanhf(gates[2 * H + j]);
-        const float og = sigmoidf(gates[3 * H + j]);
-        c[j] = fg * c[j] + ig * gg;
-        h[j] = og * tanhf(c[j]);
+    lstm_cell(m, gates, c, h);
+    for (int i = 1; i < m->n_lstm; i++) {
+        linear(st, &m->t_lstm[i], h + (size_t)(i - 1) * H, 1, gates);
+        lstm_cell(m, gates, c + (size_t)i * H, h + (size_t)i * H);
     }
-    linear(st, &m->t_pred, h, 1, P);
+    linear(st, &m->t_pred, h + (size_t)(m->n_lstm - 1) * H, 1, P);
 }
 
 static size_t tdt_greedy(const tstt_model *m, tstt_state *st, const float *x, int T, float *E, float *scr, char *out,
                          size_t out_cap) {
     const int H = m->tH, J = m->tJ, V = m->n_vocab, nd = m->n_dur, NO = V + 1 + nd;
-    float *h = scr, *c = h + H, *gates = c + H, *P = gates + 4 * H, *z = P + J, *lg = z + (size_t)TDT_B * J;
+    const int NL = m->n_lstm;
+    float *h = scr, *c = h + (size_t)NL * H, *gates = c + (size_t)NL * H, *P = gates + 4 * H, *z = P + J, *lg = z + (size_t)TDT_B * J;
     linear(st, &m->t_enc, x, T, E);
     dump(m, "joint_enc", E, (size_t)T * J);
 #ifdef TDT_STATS
     static int reg; if (!reg) { reg = 1; atexit(tdt_stats); }
 #endif
-    memset(h, 0, sizeof(float) * 2 * H);
+    memset(h, 0, sizeof(float) * 2 * NL * H);
     tdt_predict(m, st, V, h, c, gates, P);
     size_t n = 0;
     int t = 0, nsym = 0;
@@ -1366,7 +1393,7 @@ static int calc_layout(const tstt_model *m, int n_samples, int nthreads, int pc_
     if (Tm < 4) return 0;
     const int T = sub_frames(m, Tm), d = m->d, H = m->H, dk = d / H, V = m->n_vocab + 1;
     const int64_t wide = (int64_t)(m->dff > V ? m->dff : V) > 2 * d ? (m->dff > V ? m->dff : V) : 2 * d;
-    if ((int64_t)T * wide > INT32_MAX || (int64_t)(2 * T) * d > INT32_MAX || (int64_t)Tm * NMEL > INT32_MAX) return -1;
+    if ((int64_t)T * wide > INT32_MAX || (int64_t)(2 * T) * d > INT32_MAX || (int64_t)Tm * m->nmel > INT32_MAX) return -1;
     const int NT = nthreads > 1 ? nthreads : 1, NH = NT > 1 ? H : 1;
     const size_t Td = (size_t)T * d, P = (size_t)2 * T - 1, F = sizeof(float);
     const int Tp = m->attn_q8 ? (T + 15) & ~15 : (T + 3) & ~3;
@@ -1376,7 +1403,7 @@ static int calc_layout(const tstt_model *m, int n_samples, int nthreads, int pc_
      * (strip-CTC uses only min(T, CTC_STRIP) x V unless dumping full logits). */
     const int enc_wide = fuse ? 2 * d : m->dff;
     size_t big = (size_t)T * (size_t)enc_wide * F;
-    const size_t melsz = (size_t)Tm * NMEL * F;
+    const size_t melsz = (size_t)Tm * m->nmel * F;
     if (melsz > big) big = melsz;
     if (m->tdt) {
         const size_t ej = (size_t)T * (size_t)m->tJ * F;
@@ -1496,10 +1523,10 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         const int chunk = (lo.Tm + ntasks - 1) / ntasks;
         meljob_t mj = {m, audio, n_samples, lo.Tm, chunk, mel, mscr};
         tstt_pool_run(st->ctx.pool, (lo.Tm + chunk - 1) / chunk, mel_task, &mj);
-        tstt_mel_normalize(mel, lo.Tm);
+        tstt_mel_normalize(mel, lo.Tm, m->nmel);
     }
     PE(0);
-    dump(m, "mel", mel, (size_t)lo.Tm * NMEL);
+    dump(m, "mel", mel, (size_t)lo.Tm * m->nmel);
 
     ap = r0; /* subsampling scratch overlays mel scratch */
     PB(1);

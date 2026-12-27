@@ -27,7 +27,7 @@ has_cohere=0
 if build/asan/tstt -m "$T/tinycohere.q8.tstt" "$T/wav/float32_1s.wav" >/dev/null 2>&1; then has_cohere=1; fi
 has_whisper=0
 if build/asan/tstt -m "$T/tinywhisper.q8.tstt" "$T/wav/float32_1s.wav" >/dev/null 2>&1; then has_whisper=1; fi
-TINY_LIST="tiny.f32 tiny.q8 tiny.q4 tinyfc.f32 tinyfc.q8 tinyfc.q4 tinytdt.f32 tinytdt.q8 tinytdt.q4 tinytdt.f16"
+TINY_LIST="tiny.f32 tiny.q8 tiny.q4 tinyfc.f32 tinyfc.q8 tinyfc.q4 tinytdt.f32 tinytdt.q8 tinytdt.q4 tinytdt.f16 tinytdt2.f32 tinytdt2.q8 tinytdt2.q4"
 [ "$has_cohere" -eq 1 ] && TINY_LIST="$TINY_LIST tinycohere.f32 tinycohere.q8 tinycohere.q4 tinycohere.f16"
 [ "$has_whisper" -eq 1 ] && TINY_LIST="$TINY_LIST tinywhisper.f32 tinywhisper.q8 tinywhisper.q4 tinywhisper.f16"
 for tq in $TINY_LIST; do
@@ -64,11 +64,13 @@ WHISPER_TH=""
 for spec in "$T/tiny.f32.tstt:$T/wav/float32_1s.wav" "$T/tiny.q8.tstt:$T/wav/float32_1s.wav" \
             "$T/tinyfc.f32.tstt:$T/wav/float32_1s.wav" "$T/tinyfc.q8.tstt:$T/wav/float32_1s.wav" "$T/tinyfc.q8.tstt:$LS" \
             "$T/tinytdt.f32.tstt:$LS" "$T/tinytdt.q8.tstt:$LS" "$T/tinytdt.f16.tstt:$LS" \
+            "$T/tinytdt2.f32.tstt:$LS" "$T/tinytdt2.q8.tstt:$LS" \
             $COHERE_TH $WHISPER_TH "models/whisper-tiny.q8.tstt:$LS" \
             "models/pk110t.q8.tstt:$LS" \
             "models/pk110t.f16.tstt:$LS" \
             "models/ctc_small.f32.tstt:$LS" "models/ctc_small.q8.tstt:$LS" "models/ctc_small.q4gptq.tstt:$LS" \
-            "models/pk110.q8.tstt:$LS" "models/tiny.q8.tstt:$LS" "models/accurate.q8.tstt:$LS"; do
+            "models/pk110.q8.tstt:$LS" "models/tiny.q8.tstt:$LS" "models/accurate.q8.tstt:$LS" \
+            "models/pk06v2.q8.tstt:$LS"; do
     mdl=${spec%%:*}; wav=${spec#*:}; flag=
     case $wav in *:*) flag=${wav#*:}; wav=${wav%%:*};; esac
     [ -f "$mdl" ] && [ -f "$wav" ] || { echo "skip threads $mdl (not present)"; continue; }

@@ -354,6 +354,8 @@ int main(int argc, char **argv) {
         {"tdt.out.w", 72, 1, 4, 2},                  /* 40 joint output rows +1 */
     };
     const int has_tdt = entry(img, "tdt.cfg") >= 0;
+    const int has_dec = entry(img, "dec.w") >= 0;      /* TDT-only files (parakeet-tdt-0.6b) have no CTC head */
+    const int has_lstm2 = entry(img, "tdt.l1.w") >= 0; /* 2-layer prediction LSTM */
     run_case("ntensors_huge", 1, m_field, &mu[0]);
     run_case("heads_zero", 1, m_field, &mu[1]);
     run_case("dff_small", 1, m_field, &mu[2]);
@@ -395,6 +397,16 @@ int main(int argc, char **argv) {
         run_case("missing_tdt_out", 1, m_rename, (void *)"tdt.out.w");
         run_case("missing_tdt_cfg", 1, m_rename, (void *)"tdt.cfg");
         run_case("tdt_duration_255", 0, m_byte, &bmax);
+        if (has_lstm2) { /* tdt.cfg ends with the LSTM layer count byte */
+            const long ce = entry(img, "tdt.cfg");
+            const int li = 2 + img[rd64(img + ce + 96) + 1];
+            byte_t l0 = {"tdt.cfg", li, 0}, l5 = {"tdt.cfg", li, 5}, l1 = {"tdt.cfg", li, 1};
+            run_case("tdt_lstm_layers_0", 1, m_byte, &l0);
+            run_case("tdt_lstm_layers_5", 1, m_byte, &l5);
+            run_case("tdt_lstm_layers_1", 0, m_byte, &l1); /* loads: layer 1 weights are then unused */
+            run_case("missing_tdt_l1", 1, m_rename, (void *)"tdt.l1.w");
+            run_case("missing_tdt_l1_bias", 1, m_rename, (void *)"tdt.l1.b");
+        }
         /* every duration 0: the max_symbols guard (and forced blank advance) must still end the decoding */
         uint8_t *c = malloc(img_size);
         memcpy(c, img, img_size);
@@ -409,14 +421,14 @@ int main(int argc, char **argv) {
     run_case("nlayers_33", 1, m_field, &mu[28]);
     run_case("nlayers_0", 1, m_field, &mu[29]);
     run_case("vocab_size_mismatch", 1, m_field, &mu[30]);
-    run_case("dec_rows", 1, m_field, &mu[31]);
+    if (has_dec) run_case("dec_rows", 1, m_field, &mu[31]);
     run_case("f32_offset_oob", 1, m_field, &mu[32]);
     run_case("vector_len", 1, m_field, &mu[33]);
     run_case("d_huge", 1, m_field, &mu[34]);
     run_case("dff_huge", 1, m_field, &mu[35]);
     run_case("name_no_nul", 1, m_name, NULL);
     run_case("vocab_no_nul", 1, m_vocab_nul, NULL);
-    run_case("missing_dec", 1, m_rename, (void *)"dec.w");
+    if (has_dec) run_case(has_tdt ? "missing_dec_tdt_only" : "missing_dec", !has_tdt, m_rename, (void *)"dec.w");
     run_case("missing_out_ln", 1, m_rename, (void *)"l0.out.ln.g");
     const float fnan = NAN, finf = INFINITY;
     mut_t pn = {"fe.window", 0, 0, 4, 0}, ps = {"l0.ffn1.l1.w", 1, 0, 4, 0}, pi = {"sub.conv0.w", 0, 0, 4, 0};

@@ -14,6 +14,7 @@
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)
  *   --no-style-guard   Cohere: no punctuation guard (plain greedy output, as the reference implementation gives it)
  *   --lang CODE    Cohere / Whisper: language ("en", "de", ...; default auto)   --task transcribe|translate  Whisper
+ *   --beam N       CTC prefix beam width (default 1 = greedy; max 32; CTC head only, use --ctc for hybrid TDT)
  *   -t N           N threads (default 1; results are identical for any N)
  * Timing (model load, total audio, total compute, RTF) goes to stderr. Compute time excludes WAV file I/O. */
 #define _POSIX_C_SOURCE 200809L
@@ -67,7 +68,7 @@ static int run(tstt_model *m, const char *id, const char *path) {
 
 int main(int argc, char **argv) {
     const char *model = NULL, *list = NULL, *dumpdir = NULL, *lang = NULL, *mode = NULL, *task = NULL;
-    int first = argc, flags = 0, threads = 1;
+    int first = argc, flags = 0, threads = 1, beam = 1;
     if (argc > 1 && !strcmp(argv[1], "serve")) return tstt_serve_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("tstt %s\n", TSTT_VERSION); return 0; }
     for (int i = 1; i < argc; i++) {
@@ -91,13 +92,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--task") && i + 1 < argc) task = argv[++i];
         else if (!strcmp(argv[i], "--clean")) mode = "clean";
         else if (!strcmp(argv[i], "--verbatim")) mode = "verbatim";
+        else if (!strcmp(argv[i], "--beam") && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end != 0 || v < 1 || v > TSTT_MAX_BEAM) {
+                fprintf(stderr, "tstt: invalid --beam value '%s' (expected 1..%d)\n", argv[i], TSTT_MAX_BEAM);
+                return 2;
+            }
+            beam = (int)v;
+        }
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
         else { first = i; break; }
     }
     if (!model || (!list && first >= argc)) {
         fprintf(stderr, "usage: %s -m model.tstt [--dump DIR] [--chunk] [--chunk-s SEC] [--lang CODE] [--verbatim|--clean]\n"
                         "       [--task transcribe|translate] [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16]\n"
-                        "       [--no-pos-cache] [--fast-lstm] [--no-file-rowsums] [--no-style-guard] [-t threads] (-l list.tsv | file.wav ...)\n"
+                        "       [--no-pos-cache] [--fast-lstm] [--no-file-rowsums] [--no-style-guard] [--beam N] [-t threads] (-l list.tsv | file.wav ...)\n"
                         "       %s serve [--port N] [--model FILE] ...   local app for the web app (--help for options)\n",
                 argv[0], argv[0]);
         return 2;
@@ -110,6 +120,11 @@ int main(int argc, char **argv) {
     if (lang && tstt_set_language(m, lang) != 0) { fprintf(stderr, "tstt: unsupported language '%s'\n", lang); tstt_free(m); return 1; }
     if (mode && tstt_set_mode(m, mode) != 0) { fprintf(stderr, "tstt: unsupported mode '%s'\n", mode); tstt_free(m); return 1; }
     if (task && tstt_set_task(m, task) != 0) { fprintf(stderr, "tstt: unsupported task '%s'\n", task); tstt_free(m); return 1; }
+    if (beam > 1 && tstt_set_beam(m, beam) != 0) {
+        fprintf(stderr, "tstt: --beam %d requires CTC decoding (use --ctc for hybrid TDT/CTC models)\n", beam);
+        tstt_free(m);
+        return 1;
+    }
     if (threads > 1) threads = tstt_set_threads(m, threads);
     int err = 0;
     if (list) {

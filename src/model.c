@@ -140,6 +140,7 @@ struct tstt_state {
 #ifdef TSTT_WHISPER
     int translate;       /* 0 = transcribe (default), 1 = translate to English */
 #endif
+    int beam;            /* CTC prefix beam width (0/1 = greedy, 2..TSTT_MAX_BEAM = beam search) */
 };
 
 /* Tiny stdio-free tensor name builder (avoids pulling printf_core when TSTT_NO_STDIO is set). */
@@ -805,6 +806,24 @@ int tstt_state_set_mode(tstt_state *st, const char *mode) {
 int tstt_set_language(tstt_model *m, const char *lang) { return m ? tstt_state_set_language(m->def, lang) : -1; }
 int tstt_set_mode(tstt_model *m, const char *mode) { return m ? tstt_state_set_mode(m->def, mode) : -1; }
 int tstt_set_task(tstt_model *m, const char *task) { return m ? tstt_state_set_task(m->def, task) : -1; }
+int tstt_state_set_beam(tstt_state *st, int beam) {
+    if (!st || !st->m) return -1;
+    if (beam < 1 || beam > TSTT_MAX_BEAM) return -1;
+    if (beam > 1) {
+        if (st->m->tdt) return -1;
+#ifdef TSTT_COHERE
+        if (st->m->cohere) return -1;
+#endif
+#ifdef TSTT_WHISPER
+        if (st->m->whisper) return -1;
+#endif
+    }
+    st->beam = beam;
+    return 0;
+}
+int tstt_state_get_beam(const tstt_state *st) { return st ? (st->beam > 1 ? st->beam : 1) : 0; }
+int tstt_set_beam(tstt_model *m, int beam) { return m ? tstt_state_set_beam(m->def, beam) : -1; }
+int tstt_get_beam(const tstt_model *m) { return m ? tstt_state_get_beam(m->def) : 0; }
 void tstt_session_bytes(const tstt_model *m, size_t *arena, size_t *pos_cache, int *pos_cache_frames) {
     tstt_state_bytes(m ? m->def : NULL, arena, pos_cache, pos_cache_frames);
 }
@@ -1251,6 +1270,303 @@ static void ctc_greedy_step(const tstt_model *m, const float *logits, int T, int
 
 #define CTC_STRIP 16
 
+typedef struct {
+    int parent;
+    int tok;
+} ctc_node_t;
+
+typedef struct {
+    int node;
+    int last;
+    float pb;
+    float pnb;
+} ctc_beam_t;
+
+typedef struct {
+    int parent;
+    int tok;
+    int node;
+    float pb;
+    float pnb;
+    float score;
+} ctc_cand_t;
+
+typedef struct {
+    int beam;
+    int V;
+    int K;
+    int n_beams;
+    ctc_beam_t *beams;
+    ctc_node_t *nodes;
+    int n_nodes;
+    int cap_nodes;
+    int *node_ht;
+    int node_ht_cap;
+    ctc_cand_t *cands;
+    int n_cands;
+    int max_cands;
+    int *cand_ht;
+    int cand_ht_cap;
+    int *top_tok;
+    float *top_val;
+    int *top_idx;
+} ctc_beam_state;
+
+static float log_add(float a, float b) {
+    if (a == -INFINITY) return b;
+    if (b == -INFINITY) return a;
+    if (a < b) {
+        const float t = a;
+        a = b;
+        b = t;
+    }
+    return a + log1pf(expf(b - a));
+}
+
+static uint32_t ctc_hash(int parent, int tok) {
+    uint32_t h = (uint32_t)parent * 0x9E3779B1u ^ (uint32_t)tok * 0x85EBCA77u;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    return h;
+}
+
+static int ctc_pow2(int min_cap) {
+    int cap = 16;
+    while (cap < min_cap) {
+        if (cap > (1 << 29)) return 0;
+        cap *= 2;
+    }
+    return cap;
+}
+
+static void ctc_beam_free(ctc_beam_state *bs) {
+    free(bs->beams);
+    free(bs->nodes);
+    free(bs->node_ht);
+    free(bs->cands);
+    free(bs->cand_ht);
+    free(bs->top_tok);
+    free(bs->top_val);
+    free(bs->top_idx);
+    memset(bs, 0, sizeof *bs);
+}
+
+static int ctc_node_rehash(ctc_beam_state *bs, int new_cap) {
+    int *ht = (int *)malloc((size_t)new_cap * sizeof(int));
+    if (!ht) return -1;
+    for (int i = 0; i < new_cap; i++) ht[i] = -1;
+    const uint32_t mask = (uint32_t)new_cap - 1u;
+    for (int i = 0; i < bs->n_nodes; i++) {
+        uint32_t slot = ctc_hash(bs->nodes[i].parent, bs->nodes[i].tok) & mask;
+        while (ht[slot] >= 0) slot = (slot + 1u) & mask;
+        ht[slot] = i;
+    }
+    free(bs->node_ht);
+    bs->node_ht = ht;
+    bs->node_ht_cap = new_cap;
+    return 0;
+}
+
+static int ctc_node_intern(ctc_beam_state *bs, int parent, int tok) {
+    if (bs->n_nodes * 2 + 2 > bs->node_ht_cap) {
+        if (bs->node_ht_cap > (1 << 29)) return -1;
+        if (ctc_node_rehash(bs, bs->node_ht_cap * 2) != 0) return -1;
+    }
+    const uint32_t mask = (uint32_t)bs->node_ht_cap - 1u;
+    uint32_t slot = ctc_hash(parent, tok) & mask;
+    while (bs->node_ht[slot] >= 0) {
+        const int idx = bs->node_ht[slot];
+        if (bs->nodes[idx].parent == parent && bs->nodes[idx].tok == tok) return idx;
+        slot = (slot + 1u) & mask;
+    }
+    if (bs->n_nodes == bs->cap_nodes) {
+        if (bs->cap_nodes > (1 << 29)) return -1;
+        const int ncap = bs->cap_nodes * 2;
+        ctc_node_t *nn = (ctc_node_t *)realloc(bs->nodes, (size_t)ncap * sizeof(ctc_node_t));
+        if (!nn) return -1;
+        bs->nodes = nn;
+        bs->cap_nodes = ncap;
+    }
+    const int idx = bs->n_nodes++;
+    bs->nodes[idx].parent = parent;
+    bs->nodes[idx].tok = tok;
+    bs->node_ht[slot] = idx;
+    return idx;
+}
+
+static int ctc_beam_init(ctc_beam_state *bs, int beam, int V) {
+    memset(bs, 0, sizeof *bs);
+    const int non_blank = V > 1 ? V - 1 : 0;
+    int K = beam * 2;
+    if (K < 16) K = 16;
+    if (K > non_blank) K = non_blank;
+    bs->beam = beam;
+    bs->V = V;
+    bs->K = K;
+    bs->max_cands = beam * (K + 2);
+    bs->cap_nodes = 256;
+    bs->node_ht_cap = 512;
+    bs->cand_ht_cap = ctc_pow2(bs->max_cands * 2);
+    if (!bs->cand_ht_cap) return -1;
+
+    bs->beams = (ctc_beam_t *)malloc((size_t)beam * sizeof(ctc_beam_t));
+    bs->nodes = (ctc_node_t *)malloc((size_t)bs->cap_nodes * sizeof(ctc_node_t));
+    bs->node_ht = (int *)malloc((size_t)bs->node_ht_cap * sizeof(int));
+    bs->cands = (ctc_cand_t *)malloc((size_t)bs->max_cands * sizeof(ctc_cand_t));
+    bs->cand_ht = (int *)malloc((size_t)bs->cand_ht_cap * sizeof(int));
+    bs->top_tok = K > 0 ? (int *)malloc((size_t)K * sizeof(int)) : NULL;
+    bs->top_val = K > 0 ? (float *)malloc((size_t)K * sizeof(float)) : NULL;
+    bs->top_idx = (int *)malloc((size_t)beam * sizeof(int));
+    if (!bs->beams || !bs->nodes || !bs->node_ht || !bs->cands || !bs->cand_ht ||
+        (K > 0 && (!bs->top_tok || !bs->top_val)) || !bs->top_idx) {
+        ctc_beam_free(bs);
+        return -1;
+    }
+    for (int i = 0; i < bs->node_ht_cap; i++) bs->node_ht[i] = -1;
+    const int root = ctc_node_intern(bs, -1, -1);
+    if (root < 0) {
+        ctc_beam_free(bs);
+        return -1;
+    }
+    bs->beams[0].node = root;
+    bs->beams[0].last = -1;
+    bs->beams[0].pb = 0.0f;
+    bs->beams[0].pnb = -INFINITY;
+    bs->n_beams = 1;
+    return 0;
+}
+
+static int ctc_cand_add(ctc_beam_state *bs, int parent, int tok, int node, float add_pb, float add_pnb) {
+    if (add_pb == -INFINITY && add_pnb == -INFINITY) return 0;
+    const uint32_t mask = (uint32_t)bs->cand_ht_cap - 1u;
+    uint32_t slot = ctc_hash(parent, tok) & mask;
+    while (bs->cand_ht[slot] >= 0) {
+        const int idx = bs->cand_ht[slot];
+        ctc_cand_t *c = &bs->cands[idx];
+        if (c->parent == parent && c->tok == tok) {
+            c->pb = log_add(c->pb, add_pb);
+            c->pnb = log_add(c->pnb, add_pnb);
+            if (node >= 0) c->node = node;
+            return 0;
+        }
+        slot = (slot + 1u) & mask;
+    }
+    if (bs->n_cands >= bs->max_cands) return -1;
+    const int idx = bs->n_cands++;
+    bs->cands[idx].parent = parent;
+    bs->cands[idx].tok = tok;
+    bs->cands[idx].node = node;
+    bs->cands[idx].pb = add_pb;
+    bs->cands[idx].pnb = add_pnb;
+    bs->cands[idx].score = -INFINITY;
+    bs->cand_ht[slot] = idx;
+    return 0;
+}
+
+static int ctc_cand_better(const ctc_cand_t *a, const ctc_cand_t *b) {
+    if (a->score != b->score) return a->score > b->score;
+    if (a->parent != b->parent) return a->parent < b->parent;
+    return a->tok < b->tok;
+}
+
+/* CTC prefix beam search over T frames (stateful across CTC_STRIP boundaries). */
+static int ctc_prefix_beam_step(const tstt_model *m, ctc_beam_state *bs, const float *logits, int T) {
+    const int V = m->n_vocab + 1;
+    const int blank = V - 1;
+    const int K = bs->K;
+    for (int t = 0; t < T; t++) {
+        const float *r = logits + (size_t)t * V;
+        float max_l = r[0];
+        for (int c = 1; c < V; c++)
+            if (r[c] > max_l) max_l = r[c];
+        if (!isfinite(max_l)) return -1;
+        double sum = 0.0;
+        for (int c = 0; c < V; c++) sum += (double)expf(r[c] - max_l);
+        const float log_z = max_l + (float)log(sum);
+        if (!isfinite(log_z)) return -1;
+        const float lp_b = r[blank] - log_z;
+
+        int ntop = 0;
+        for (int c = 0; c < blank; c++) {
+            const float v = r[c];
+            if (ntop == K && v <= bs->top_val[K - 1]) continue;
+            int pos = ntop < K ? ntop++ : K - 1;
+            while (pos > 0 && v > bs->top_val[pos - 1]) {
+                bs->top_val[pos] = bs->top_val[pos - 1];
+                bs->top_tok[pos] = bs->top_tok[pos - 1];
+                pos--;
+            }
+            bs->top_val[pos] = v;
+            bs->top_tok[pos] = c;
+        }
+
+        bs->n_cands = 0;
+        memset(bs->cand_ht, 0xff, (size_t)bs->cand_ht_cap * sizeof(int));
+
+        for (int i = 0; i < bs->n_beams; i++) {
+            const ctc_beam_t *b = &bs->beams[i];
+            const int b_parent = bs->nodes[b->node].parent;
+            const float ptot = log_add(b->pb, b->pnb);
+            if (ctc_cand_add(bs, b_parent, b->last, b->node, ptot + lp_b, -INFINITY) != 0) return -1;
+            for (int j = 0; j < ntop; j++) {
+                const int tok = bs->top_tok[j];
+                const float lp = bs->top_val[j] - log_z;
+                if (tok == b->last) {
+                    if (b->pnb > -INFINITY && ctc_cand_add(bs, b_parent, tok, b->node, -INFINITY, b->pnb + lp) != 0)
+                        return -1;
+                    if (b->pb > -INFINITY && ctc_cand_add(bs, b->node, tok, -1, -INFINITY, b->pb + lp) != 0)
+                        return -1;
+                } else {
+                    if (ctc_cand_add(bs, b->node, tok, -1, -INFINITY, ptot + lp) != 0) return -1;
+                }
+            }
+        }
+
+        for (int i = 0; i < bs->n_cands; i++) bs->cands[i].score = log_add(bs->cands[i].pb, bs->cands[i].pnb);
+        int nkeep = 0;
+        for (int i = 0; i < bs->n_cands; i++) {
+            if (nkeep == bs->beam && !ctc_cand_better(&bs->cands[i], &bs->cands[bs->top_idx[nkeep - 1]])) continue;
+            int pos = nkeep < bs->beam ? nkeep++ : bs->beam - 1;
+            while (pos > 0 && ctc_cand_better(&bs->cands[i], &bs->cands[bs->top_idx[pos - 1]])) {
+                bs->top_idx[pos] = bs->top_idx[pos - 1];
+                pos--;
+            }
+            bs->top_idx[pos] = i;
+        }
+        bs->n_beams = nkeep;
+        for (int i = 0; i < nkeep; i++) {
+            const ctc_cand_t *c = &bs->cands[bs->top_idx[i]];
+            int node = c->node;
+            if (node < 0) {
+                node = ctc_node_intern(bs, c->parent, c->tok);
+                if (node < 0) return -1;
+            }
+            bs->beams[i].node = node;
+            bs->beams[i].last = c->tok;
+            bs->beams[i].pb = c->pb;
+            bs->beams[i].pnb = c->pnb;
+        }
+    }
+    return 0;
+}
+
+static int ctc_beam_decode(const tstt_model *m, const ctc_beam_state *bs, char *out, size_t out_cap, size_t *n) {
+    if (bs->n_beams <= 0) return 0;
+    const int node = bs->beams[0].node;
+    int len = 0;
+    for (int cur = node; cur >= 0 && bs->nodes[cur].tok >= 0; cur = bs->nodes[cur].parent) len++;
+    if (len == 0) return 0;
+    int *toks = (int *)malloc((size_t)len * sizeof(int));
+    if (!toks) return -1;
+    int pos = len;
+    for (int cur = node; cur >= 0 && bs->nodes[cur].tok >= 0; cur = bs->nodes[cur].parent)
+        toks[--pos] = bs->nodes[cur].tok;
+    for (int i = 0; i < len; i++) put_piece(m->vocab[toks[i]], out, out_cap, n);
+    free(toks);
+    return 0;
+}
+
 #ifndef TSTT_NO_TDT
 #ifdef TDT_STATS
 static long nb, nrows, nused;
@@ -1575,20 +1891,43 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         PE(9);
     } else
 #endif
-    { /* CTC head + greedy decode (strip-CTC unless dumping full logits) */
+    { /* CTC head + greedy (beam <= 1) or prefix beam search (strip-CTC unless dumping full logits) */
         float *logits = w.big;
         int prev = -1;
+        const int use_beam = st->beam > 1;
+        ctc_beam_state bs;
+        int beam_ok = 0;
         PB(8);
+        if (use_beam) {
+            if (ctc_beam_init(&bs, st->beam, V) == 0) beam_ok = 1;
+            else st->err = 1;
+        }
         if (want_dump) {
             linear(st, &m->dec, x, T, logits);
             dump(m, "logits", logits, (size_t)T * V);
-            if (!st->err) ctc_greedy_step(m, logits, T, &prev, out, out_cap, &n);
+            if (!st->err) {
+                if (use_beam) {
+                    if (ctc_prefix_beam_step(m, &bs, logits, T) != 0) st->err = 1;
+                } else {
+                    ctc_greedy_step(m, logits, T, &prev, out, out_cap, &n);
+                }
+            }
         } else {
             for (int t0 = 0; t0 < T && !st->err; t0 += CTC_STRIP) {
                 const int nt = T - t0 < CTC_STRIP ? T - t0 : CTC_STRIP;
                 linear(st, &m->dec, x + (size_t)t0 * d, nt, logits);
-                if (!st->err) ctc_greedy_step(m, logits, nt, &prev, out, out_cap, &n);
+                if (!st->err) {
+                    if (use_beam) {
+                        if (ctc_prefix_beam_step(m, &bs, logits, nt) != 0) st->err = 1;
+                    } else {
+                        ctc_greedy_step(m, logits, nt, &prev, out, out_cap, &n);
+                    }
+                }
             }
+        }
+        if (beam_ok) {
+            if (!st->err && ctc_beam_decode(m, &bs, out, out_cap, &n) != 0) st->err = 1;
+            ctc_beam_free(&bs);
         }
         PE(8);
     }
@@ -1775,6 +2114,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
         for (int i = 1; i < saved_nt; i++) {
             states[i] = tstt_state_new(m);
             if (!states[i]) { err = 1; break; }
+            states[i]->beam = def->beam;
 #ifdef TSTT_COHERE
             memcpy(states[i]->lang, def->lang, sizeof def->lang);
             states[i]->cohere_clean = def->cohere_clean;

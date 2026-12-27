@@ -168,6 +168,21 @@ int main(int argc, char **argv) {
         char small[3];
         if (tstt_transcribe(m, audio, 16000, small, sizeof small) < 0 || strlen(small) > 2) { printf("FAIL: small output buffer\n"); failures++; }
         if (tstt_transcribe(m, audio, 16000, NULL, 0) < 0) { printf("FAIL: NULL output with cap 0\n"); failures++; }
+        if (tstt_set_beam(NULL, 4) != -1 || tstt_set_beam(m, 0) != -1 ||
+            tstt_set_beam(m, TSTT_MAX_BEAM + 1) != -1 || tstt_set_beam(m, 1) != 0 || tstt_get_beam(m) != 1) {
+            printf("FAIL: beam API bounds\n");
+            failures++;
+        }
+        if (entry(img, "tdt.cfg") >= 0 || entry(img, "whisper.cfg") >= 0 || entry(img, "cohere.cfg") >= 0) {
+            if (tstt_set_beam(m, 4) != -1) { printf("FAIL: beam > 1 accepted on non-CTC model\n"); failures++; }
+        } else {
+            if (tstt_set_beam(m, 4) != 0 || tstt_get_beam(m) != 4 ||
+                tstt_transcribe(m, audio, 16000, text, sizeof text) < 0 ||
+                tstt_set_beam(m, 1) != 0) {
+                printf("FAIL: CTC beam transcribe\n");
+                failures++;
+            }
+        }
         if (entry(img, "whisper.cfg") >= 0) { /* languages, tasks, long audio (chunked), caller-provided arena */
             const int bad = tstt_set_language(m, "ja") || tstt_set_language(m, "xx") != -1 || tstt_set_language(m, "english") != -1 ||
                             tstt_set_task(m, "translate") || tstt_set_task(m, "sing") != -1 || tstt_set_task(m, NULL) || tstt_set_language(m, "auto");

@@ -96,6 +96,17 @@ int tstt_set_language(tstt_model *m, const char *lang);
 int tstt_set_mode(tstt_model *m, const char *mode);
 int tstt_set_task(tstt_model *m, const char *task);
 
+/* Maximum CTC prefix beam width accepted by tstt_set_beam / tstt_state_set_beam. */
+#define TSTT_MAX_BEAM 32
+
+/* CTC prefix beam width (default 1 = greedy). Values in 2..TSTT_MAX_BEAM enable pure-C99 CTC prefix beam search on
+ * CTC decoding paths; 1 keeps the default greedy decoder bit-identical. Returns 0 on success, -1 on NULL
+ * state/model, out-of-range beam, or beam > 1 on a non-CTC decoding path (TDT, Cohere, Whisper). */
+int tstt_state_set_beam(tstt_state *st, int beam);
+int tstt_state_get_beam(const tstt_state *st);
+int tstt_set_beam(tstt_model *m, int beam);
+int tstt_get_beam(const tstt_model *m);
+
 /* Debug: if set, intermediate activations are written as raw float32 files into this directory
  * (mel.f32 [T][80], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */
 void tstt_set_dump_dir(tstt_model *m, const char *dir);

@@ -5,6 +5,8 @@ loader and forward-pass tests run without the real 13M-parameter model. Python s
                                                 and OUTDIR/tinyfc.{f32,q8,q4}.tstt (FastConformer, 'dw_striding' x8, C=32 != d)
                                                 and OUTDIR/tinytdt.{f32,q8,q4,f16}.tstt (tinyfc + a TDT head, format
                                                 version 2; f16: every matrix as IEEE half, dtype 4)
+                                                and OUTDIR/tinytdt2.{f32,q8,q4}.tstt (like parakeet-tdt-0.6b: 128 mel
+                                                bins, a 2-layer prediction LSTM and no CTC head)
 """
 import math, os, random, struct, sys
 
@@ -25,13 +27,13 @@ def vec(n, a=0.1, c=0.0):
     return [c + rnd.uniform(-a, a) for _ in range(n)]
 
 
-def build(fc, tdt=False):
+def build(fc, tdt=False, nmel=80, nl=1, ctc=True):
   C = 32 if fc else d
   T = []  # (name, rows-or-flat, quantizable)
   T.append(("fe.window", [0.5 - 0.5 * math.cos(2 * math.pi * i / 399) for i in range(400)], False))
-  fb = [[0.0] * 257 for _ in range(80)]
-  for m in range(80):  # triangular-ish filters so every mel bin has a non-empty range
-      c = 1 + m * 3
+  fb = [[0.0] * 257 for _ in range(nmel)]
+  for m in range(nmel):  # triangular-ish filters so every mel bin has a non-empty range
+      c = 1 + m * (3 if nmel == 80 else 2)
       for j in range(max(0, c - 2), min(257, c + 3)):
           fb[m][j] = 1.0 - abs(j - c) / 3
   T.append(("fe.fb", fb, False))
@@ -41,7 +43,7 @@ def build(fc, tdt=False):
       for o in ("2", "3"):
           T.append((f"sub.dw{o}.w", mat(9, C), False)); T.append((f"sub.dw{o}.b", vec(C), False))
           T.append((f"sub.pw{o}.w", mat(C, C, 0.2), True)); T.append((f"sub.pw{o}.b", vec(C), False))
-      T.append(("sub.out.w", mat(d, 10 * C, 0.05), True))
+      T.append(("sub.out.w", mat(d, nmel // 8 * C, 0.05), True))
   else:
       T.append(("sub.conv2.w", mat(d, 9 * d, 0.1), True))
       T.append(("sub.conv2.b", vec(d), False))
@@ -63,11 +65,14 @@ def build(fc, tdt=False):
       T.append((o + "conv.dw.w", mat(K, d), False)); T.append((o + "conv.dw.b", vec(d), False))
       T.append((o + "conv.pw2.w", mat(d, d), True)); T.append((o + "conv.pw2.b", vec(d), False))
       T.append((o + "out.ln.g", vec(d, 0.1, 1.0), False)); T.append((o + "out.ln.b", vec(d), False))
-  T.append(("dec.w", mat(nvocab + 1, d), True))
-  T.append(("dec.b", vec(nvocab + 1), False))
+  if ctc:
+      T.append(("dec.w", mat(nvocab + 1, d), True))
+      T.append(("dec.b", vec(nvocab + 1), False))
   if tdt:  # same layout as tools/convert.py --tdt; quantized like convert.py: int8 in q8 and q4 files
       T.append(("tdt.gx", mat(nvocab + 1, 4 * TH, 1.0), "q8"))
       T.append(("tdt.whh.w", mat(4 * TH, TH, 0.5), "q8"))
+      for i in range(1, nl):
+          T.append((f"tdt.l{i}.w", mat(4 * TH, 2 * TH, 0.5), "q8")); T.append((f"tdt.l{i}.b", vec(4 * TH), False))
       T.append(("tdt.pred.w", mat(TJ, TH, 0.5), "q8")); T.append(("tdt.pred.b", vec(TJ), False))
       T.append(("tdt.enc.w", mat(TJ, d, 0.5), "q8")); T.append(("tdt.enc.b", vec(TJ), False))
       T.append(("tdt.out.w", mat(nvocab + 1 + len(DURS), TJ, 0.5), "q8")); T.append(("tdt.out.b", vec(nvocab + 1 + len(DURS)), False))
@@ -80,68 +85,6 @@ def shape_of(a):
 
 def flat(a):
     return [x for r in a for x in r] if isinstance(a[0], list) else a
-
-
-def write(path, quant, T, C, fc, tdt=False):
-    blobs, entries, off = [], [], 0
-
-    def add(b):
-        nonlocal off
-        off = (off + 63) & ~63
-        blobs.append((off, b)); s = off; off += len(b); return s
-
-    for name, a, q in T:
-        sh = shape_of(a)
-        if q and quant == "f16":
-            f = flat(a)
-            o1 = add(struct.pack(f"<{len(f)}e", *f))
-            entries.append((name, 4, sh, 0, o1, 2 * len(f), 0, 0))
-        elif q and quant != "f32":
-            n, k = sh
-            if quant == "q8" or q == "q8":
-                qv, sc = [], []
-                for r in a:
-                    s = max(abs(x) for x in r) / 127 or 1.0
-                    sc.append(s); qv += [max(-127, min(127, round(x / s))) for x in r]
-                o1 = add(struct.pack(f"<{n * k}b", *qv)); o2 = add(struct.pack(f"<{n}f", *sc))
-                entries.append((name, 1, sh, k, o1, n * k, o2, 4 * n))
-            else:
-                G = 16
-                qv, sc = [], []
-                for r in a:
-                    for g in range(k // G):
-                        grp = r[g * G:(g + 1) * G]
-                        s = struct.unpack("<e", struct.pack("<e", max(abs(x) for x in grp) / 7 or 1e-3))[0]
-                        sc.append(s); qv += [max(-8, min(7, round(x / s))) for x in grp]
-                packed = bytes(((qv[2 * i] & 15) | ((qv[2 * i + 1] & 15) << 4)) for i in range(len(qv) // 2))
-                o1 = add(packed); o2 = add(struct.pack(f"<{len(sc)}e", *sc))
-                entries.append((name, 2, sh, G, o1, len(packed), o2, 2 * len(sc)))
-        else:
-            f = flat(a)
-            o1 = add(struct.pack(f"<{len(f)}f", *f))
-            entries.append((name, 0, sh, 0, o1, 4 * len(f), 0, 0))
-    vb = b"\0".join(t.encode() for t in vocab) + b"\0"
-    o1 = add(vb); entries.append(("vocab", 3, (len(vb),), 0, o1, len(vb), 0, 0))
-    if tdt:
-        cb = bytes([MAXSYM, len(DURS)] + DURS)
-        o1 = add(cb); entries.append(("tdt.cfg", 3, (len(cb),), 0, o1, len(cb), 0, 0))
-    hp = [L, d, H, dff, K, 80, 512, 160, 400, nvocab, nvocab, C, 0, 1 if fc else 0, TH if tdt else 0, TJ if tdt else 0]
-    hdr = struct.pack("<4sII16I", b"TSTT", 2 if tdt else 1, len(entries), *hp)
-    base = (len(hdr) + 128 * len(entries) + 63) & ~63
-    with open(path, "wb") as fh:
-        fh.write(hdr)
-        for name, dt, sh, G, a1, n1, a2, n2 in entries:
-            s4 = list(sh) + [1] * (4 - len(sh))
-            fh.write(struct.pack("<64sII4IIIQQQQ", name.encode(), dt, len(sh), *s4, G, 0, base + a1, n1, (base + a2) if n2 else 0, n2))
-        fh.write(b"\0" * (base - fh.tell()))
-        for s, b in blobs:
-            fh.write(b"\0" * (base + s - fh.tell())); fh.write(b)
-
-
-for fc, tdt, stem in ((False, False, "tiny"), (True, False, "tinyfc"), (True, True, "tinytdt")):
-    T, C = build(fc, tdt)
-    for q in ("f32", "q8", "q4") + (("f16",) if tdt else ()):
-        write(os.path.join(out, f"{stem}.{q}.tstt"), q, T, C, fc, tdt)
 
 
 def serialize(path, version, quant, T, raw, hp):
@@ -193,6 +136,23 @@ def serialize(path, version, quant, T, raw, hp):
         for s, b in blobs:
             fh.write(b"\0" * (base + s - fh.tell())); fh.write(b)
 
+
+def write(path, quant, T, C, fc, tdt=False, nmel=80, nl=1):
+    raw = [("vocab", b"\0".join(t.encode() for t in vocab) + b"\0")]
+    if tdt: raw.append(("tdt.cfg", bytes([MAXSYM, len(DURS)] + DURS + ([nl] if nl != 1 else []))))
+    hp = [L, d, H, dff, K, nmel, 512, 160, 400, nvocab, nvocab, C, 0, 1 if fc else 0, TH if tdt else 0, TJ if tdt else 0]
+    serialize(path, 2 if tdt else 1, quant, T, raw, hp)
+
+
+for fc, tdt, stem in ((False, False, "tiny"), (True, False, "tinyfc"), (True, True, "tinytdt")):
+    T, C = build(fc, tdt)
+    for q in ("f32", "q8", "q4") + (("f16",) if tdt else ()):
+        write(os.path.join(out, f"{stem}.{q}.tstt"), q, T, C, fc, tdt)
+_rnd, rnd = rnd, random.Random(4321)  # own stream, so the other tiny models keep their weights
+T, C = build(True, True, nmel=128, nl=2, ctc=False)
+for q in ("f32", "q8", "q4"):
+    write(os.path.join(out, f"tinytdt2.{q}.tstt"), q, T, C, True, True, nmel=128, nl=2)
+rnd = _rnd
 
 
 def write_cohere(path, quant):

@@ -54,6 +54,12 @@ curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parake
 # optional, x86 with AVX-VNNI: store the weight row sums so the model loads in ~1 ms instead of ~8 ms
 python3 tools/add_rowsums.py models/accurate.q8.tstt models/accurate.q8rs.tstt
 
+# Parakeet TDT 0.6B v2 (English) or v3 (25 European languages): TDT only, so --tdt is required
+mkdir -p models/pk06v2
+curl -fL https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2/resolve/main/parakeet-tdt-0.6b-v2.nemo \
+  -o models/pk06v2.nemo && tar -xf models/pk06v2.nemo -C models/pk06v2
+.venv/bin/python tools/convert.py models/pk06v2 models/pk06v2.q8.tstt --quant q8 --fold-ln --tdt
+
 # Multilingual (Cohere Transcribe 2 Nano)
 # Download config.json, generation_config.json, processor_config.json, tokenizer.json, model.safetensors
 # from https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano into models/cohere-nano/
@@ -128,8 +134,11 @@ one f16 scale per (row, group); 3 = raw bytes (vocabulary, TDT config, stored ro
 
 Hyper-parameter 13 is the subsampling type (0 = `striding` ×4, 1 = `dw_striding` ×8) and 11 its channel count.
 **Version 1** has a CTC head only. **Version 2** (`--tdt`) adds a TDT head: hyper-parameters 14 and 15 are the
-prediction-network and joint hidden sizes, and the tensors `tdt.cfg` (max symbols, durations), `tdt.gx` (embedding ×
-W_ihᵀ + LSTM biases, one row per previous token), `tdt.whh.w`, `tdt.pred.*`, `tdt.enc.*` and `tdt.out.*`.
+prediction-network and joint hidden sizes, and the tensors `tdt.cfg` (max symbols, durations, and the LSTM layer count
+when it is not 1), `tdt.gx` (embedding × W_ihᵀ + LSTM biases, one row per previous token), `tdt.whh.w`, `tdt.l<i>.*` for
+LSTM layers 2 and up (`[W_ih | W_hh]` and the summed biases), `tdt.pred.*`, `tdt.enc.*` and `tdt.out.*`. Hyper-parameter
+5 is the mel bin count (80, or 128 for Parakeet TDT 0.6B). A TDT-only checkpoint (Parakeet TDT 0.6B) has no CTC head
+(`dec.*`), so `--ctc` is refused for it.
 **Version 3** (`tools/convert_cohere.py`) stores a `cohere_asr_v2` encoder-decoder model: `cohere.cfg` (versioned
 architecture parameters, prompt token IDs, and the supported language code table; no token IDs are hardcoded in C),
 `tok.meta` (`u16[V]` token classes for normal pieces, special tokens, and `<0xNN>` UTF-8 byte fallbacks), 128-bin
@@ -148,7 +157,7 @@ files and ignore the extra tensors.
 ### Validation
 
 The file is treated as untrusted input. At load tstt checks: header size and magic; the tensor count against the file
-size; every hyper-parameter's range and the front-end constants (80 mels for v1/v2 or 128 mels for v3, n_fft 512,
+size; every hyper-parameter's range and the front-end constants (80 or 128 mels for v1/v2, 128 mels for v3, n_fft 512,
 hop 160, window 400, plus head dimension caps such as `dk <= 256`); for every tensor a NUL-terminated name, a known
 dtype, 1–4 dimensions, a byte size matching dtype × shape, a 64-byte-aligned offset inside the file (overflow-safe),
 and for quantized tensors a group that divides K with a scale block of exactly the right size; every matrix and vector

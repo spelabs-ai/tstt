@@ -1,6 +1,7 @@
 """Convert a NeMo Conformer-CTC checkpoint into a single flat .tstt file for the C engine.
 Supported: stt_en_conformer_ctc_small ('striding' x4 subsampling) and FastConformer ('dw_striding' x8, e.g.
-parakeet-tdt_ctc-110m: its auxiliary CTC head always, and with --tdt also its TDT head).
+parakeet-tdt_ctc-110m: its auxiliary CTC head always, and with --tdt also its TDT head; parakeet-tdt-0.6b-v2/v3:
+128 mel bins, no layer biases, 2-layer prediction LSTM and no CTC head, so --tdt is required).
 
   python tools/convert.py models/nemo out.tstt --quant f32|f16|q8|q4 [--group 32] [--fold-ln] [--tdt]
 
@@ -17,10 +18,13 @@ dtype 0 = f32; 1 = i8 (row-major [N][K], f32 scale per (row, group of `group` al
 hparams[11] = subsampling conv channels C, hparams[13] = subsampling type (0 striding x4, C == d; 1 dw_striding x8).
 Version 1: CTC head only, hparams[14] = hparams[15] = 0. Version 2 (--tdt, hybrid TDT/CTC checkpoints): also a TDT head,
 hparams[14] = prediction-network hidden size H, hparams[15] = joint hidden size J, and the tensors
-  tdt.cfg   bytes [max_symbols, n_durations, durations...]   (greedy decoding settings from the checkpoint config)
+  tdt.cfg   bytes [max_symbols, n_durations, durations..., (n_lstm)]   (greedy decoding settings from the checkpoint
+                       config; the LSTM layer count byte is written only when it is not 1)
   tdt.gx    [V+1][4H]  embedding @ W_ih^T + b_ih + b_hh: LSTM input-gate pre-activations per previous token (row V,
                        the blank/padding row, is the start-of-sequence input: zero embedding -> biases only)
   tdt.whh.w [4H][H]    LSTM recurrent weights (gate order i, f, g, o as PyTorch)
+  tdt.l<i>.{w,b} [4H][2H], [4H]   LSTM layer i >= 1: [W_ih | W_hh] on [h_{i-1}; h_i], b_ih + b_hh
+A checkpoint without a CTC head (TDT only) has no dec.{w,b}; the engine then decodes with TDT only.
   tdt.pred.{w,b} [J][H], tdt.enc.{w,b} [J][d], tdt.out.{w,b} [V+1+n_durations][J]   (joint network)
 The TDT matrices are int8 per-channel in q8 and q4 files (they are small and run with one row at a time).
 The version-1 output is unchanged by the TDT support (byte-identical files without --tdt).
@@ -28,8 +32,10 @@ Exact (fp32) folds done here: xscale sqrt(d) into pre_encode.out (only if the mo
 0.5 macaron factor into ffn linear2, 1/sqrt(d_k) into linear_q and pos_bias_u/v.
 Optional --fold-ln folds LayerNorm gamma/beta into the following linear layer(s).
 """
-import argparse, math, struct
+import argparse, math, os, sys
 import numpy as np, torch, yaml
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tstt_io import Writer, pack4, q4, q8
 
 ap = argparse.ArgumentParser()
 ap.add_argument("nemo_dir"); ap.add_argument("out")
@@ -61,9 +67,13 @@ assert e.get("conv_norm_type", "batch_norm") == "batch_norm" and not e.get("caus
 C = e["subsampling_conv_channels"] if SUBT else d
 pp = cfg["preprocessor"]  # front-end constants the engine implements (frontend.c)
 assert (pp["features"], pp["n_fft"], pp["window_size"], pp["window_stride"], pp["normalize"], pp.get("frame_splicing", 1)) \
-    == (80, 512, 0.025, 0.01, "per_feature", 1), "unsupported preprocessor"
-HYB = "aux_ctc" in cfg  # hybrid transducer + CTC: the CTC head lives in ctc_decoder.*
-vocab = list((cfg["aux_ctc"]["decoder"] if HYB else cfg["decoder"])["vocabulary"])
+    in ((80, 512, 0.025, 0.01, "per_feature", 1), (128, 512, 0.025, 0.01, "per_feature", 1)), "unsupported preprocessor"
+NMEL = pp["features"]
+TRANS = "joint" in cfg  # transducer (TDT): cfg["decoder"] is the prediction net; a CTC head, if any, is ctc_decoder.*
+if TRANS:  # aux_ctc's vocabulary, else the joint's (TDT-only checkpoints leave it empty or drop aux_ctc)
+    vocab = list(((cfg.get("aux_ctc") or {}).get("decoder") or {}).get("vocabulary") or cfg["joint"]["vocabulary"])
+else:
+    vocab = list(cfg["decoder"]["vocabulary"])
 keep = [s for s in args.keep_f32.split(",") if s]
 keep8 = [s for s in args.keep_q8.split(",") if s]
 
@@ -71,7 +81,7 @@ T = {}  # name -> (array, quantizable)
 def put(name, a, q=False): T[name] = (np.ascontiguousarray(a, dtype=np.float32), q)
 
 put("fe.window", sd["preprocessor.featurizer.window"])
-put("fe.fb", sd["preprocessor.featurizer.fb"][0])                      # (80, 257)
+put("fe.fb", sd["preprocessor.featurizer.fb"][0])                      # (NMEL, 257)
 pre = "encoder.pre_encode."
 put("sub.conv0.w", sd[pre + "conv.0.weight"].reshape(C, 9).T)  # stored [kh*3+kw][c]
 put("sub.conv0.b", sd[pre + "conv.0.bias"])
@@ -87,7 +97,7 @@ else:  # two [depthwise 3x3 stride 2 -> pointwise 1x1 -> ReLU] stages
         put(f"sub.pw{o}.b", sd[pre + f"conv.{pw}.bias"])
 xs = math.sqrt(d) if e.get("xscaling", True) else 1.0
 # NeMo flattens (c, f') as c*F'+f'; engine produces [f'][c], so permute input index to f'*C+c
-Fq = 80 // (4, 8)[SUBT]
+Fq = NMEL // (4, 8)[SUBT]
 put("sub.out.w", (sd[pre + "out.weight"] * xs).reshape(d, C, Fq).transpose(0, 2, 1).reshape(d, Fq * C), True)
 put("sub.out.b", sd[pre + "out.bias"] * xs)
 
@@ -99,7 +109,7 @@ for i in range(L):
     g = lambda n: sd[p + n]
     def lin(dst, src, ln=None, scale=1.0, bias=True):
         W = g(src + ".weight"); W = W.reshape(W.shape[0], -1) * scale
-        b = (g(src + ".bias") * scale) if bias else np.zeros(W.shape[0], np.float32)
+        b = (g(src + ".bias") * scale) if bias and p + src + ".bias" in sd else np.zeros(W.shape[0], np.float32)  # use_bias: false
         if ln is not None and args.fold_ln:
             W, b = ln_fold(W, b, g(ln + ".weight"), g(ln + ".bias"))
         put(dst + ".w", W, True); put(dst + ".b", b)
@@ -122,22 +132,29 @@ for i in range(L):
     lin(o + "conv.pw1", "conv.pointwise_conv1", ln="norm_conv")
     s = g("conv.batch_norm.weight") / np.sqrt(g("conv.batch_norm.running_var") + 1e-5)
     put(o + "conv.dw.w", (g("conv.depthwise_conv.weight").reshape(d, K) * s[:, None]).T)  # stored [k][c]
-    put(o + "conv.dw.b", (g("conv.depthwise_conv.bias") - g("conv.batch_norm.running_mean")) * s + g("conv.batch_norm.bias"))
+    dwb = g("conv.depthwise_conv.bias") if p + "conv.depthwise_conv.bias" in sd else 0.0
+    put(o + "conv.dw.b", (dwb - g("conv.batch_norm.running_mean")) * s + g("conv.batch_norm.bias"))
     lin(o + "conv.pw2", "conv.pointwise_conv2")
     norm(o + "out.ln", "norm_out", False)
-hd = "ctc_decoder." if HYB else "decoder."
-put("dec.w", sd[hd + "decoder_layers.0.weight"].reshape(len(vocab) + 1, d), True)
-put("dec.b", sd[hd + "decoder_layers.0.bias"])
+hd = "ctc_decoder." if TRANS else "decoder."
+if hd + "decoder_layers.0.weight" in sd:
+    put("dec.w", sd[hd + "decoder_layers.0.weight"].reshape(len(vocab) + 1, d), True)
+    put("dec.b", sd[hd + "decoder_layers.0.bias"])
+else:
+    assert TRANS and args.tdt, "no CTC head in this checkpoint: it needs --tdt"
+    print("no CTC head in this checkpoint: TDT only")
 
 TDT_H = TDT_J = 0
 if args.tdt:
-    assert HYB and "joint" in cfg, "--tdt needs a hybrid TDT/CTC checkpoint"
+    assert TRANS, "--tdt needs a TDT checkpoint"
     jc, pc = cfg["joint"], cfg["decoder"]["prednet"]
     assert list(jc["vocabulary"]) == vocab and cfg["decoder"].get("blank_as_pad", True)
-    assert pc.get("pred_rnn_layers", 1) == 1 and jc["jointnet"]["activation"] == "relu" and cfg["decoding"]["model_type"] == "tdt"
+    NL = pc.get("pred_rnn_layers", 1)
+    assert 1 <= NL <= 4 and jc["jointnet"]["activation"] == "relu" and cfg["decoding"]["model_type"] == "tdt"
     durs = [int(x) for x in cfg["decoding"]["durations"]]
     assert durs == list(cfg["model_defaults"].get("tdt_durations", durs)) and all(0 <= x <= 255 for x in durs)
     msym = int(cfg["decoding"]["greedy"]["max_symbols"])
+    assert 1 <= msym <= 255 and 1 <= len(durs) <= 16, "tdt.cfg out of range (engine: max_symbols 1..255, 1..16 durations)"
     TDT_H, TDT_J = pc["pred_hidden"], jc["jointnet"]["joint_hidden"]
     V1 = len(vocab) + 1
     emb = sd["decoder.prediction.embed.weight"].astype(np.float64)        # (V+1, H); row V (blank) is the zero pad
@@ -146,15 +163,15 @@ if args.tdt:
     gx = emb @ sd[lstm + "weight_ih_l0"].astype(np.float64).T + sd[lstm + "bias_ih_l0"] + sd[lstm + "bias_hh_l0"]
     put("tdt.gx", gx, True)
     put("tdt.whh.w", sd[lstm + "weight_hh_l0"], True)
+    for i in range(1, NL):
+        put(f"tdt.l{i}.w", np.concatenate([sd[lstm + f"weight_ih_l{i}"], sd[lstm + f"weight_hh_l{i}"]], 1), True)
+        put(f"tdt.l{i}.b", sd[lstm + f"bias_ih_l{i}"] + sd[lstm + f"bias_hh_l{i}"])
+    assert lstm + f"weight_ih_l{NL}" not in sd
     for dst, src in (("pred", "pred"), ("enc", "enc"), ("out", "joint_net.2")):
         put(f"tdt.{dst}.w", sd[f"joint.{src}.weight"], True); put(f"tdt.{dst}.b", sd[f"joint.{src}.bias"])
     assert T["tdt.out.w"][0].shape == (V1 + len(durs), TDT_J)
 
 # ------------------------------------------------------------------ quantization
-def q8(W):
-    s = np.abs(W).max(1, keepdims=True) / 127.0; s[s == 0] = 1
-    return np.clip(np.round(W / s), -127, 127).astype(np.int8), s.astype(np.float32), W.shape[1]
-
 FALLBACK = []
 def pick_group(name, Kd, G):
     if Kd % G == 0: return G
@@ -162,87 +179,43 @@ def pick_group(name, Kd, G):
     if Kd % 16: raise SystemExit(f"{name}: K={Kd} is not a multiple of 16")
     FALLBACK.append((name, Kd)); return 16
 
-def q4(W, G, name=""):
-    N, Kd = W.shape
-    G = pick_group(name, Kd, G)
-    Wg = W.reshape(N, Kd // G, G)
-    amax = np.abs(Wg).max(2, keepdims=True); amax[amax == 0] = 1e-8
-    best_s, best_e = None, None
-    for f in np.linspace(0.70, 1.0, 16):  # per-group MSE-optimal clipping search
-        s = (amax * f / 7.0).astype(np.float16).astype(np.float32)
-        e = ((np.clip(np.round(Wg / s), -8, 7) * s - Wg) ** 2).sum(2, keepdims=True)
-        if best_e is None: best_s, best_e = s, e
-        else:
-            m = e < best_e; best_s = np.where(m, s, best_s); best_e = np.where(m, e, best_e)
-    qv = np.clip(np.round(Wg / best_s), -8, 7).astype(np.int8).reshape(N, Kd)
-    lo, hi = (qv[:, 0::2] & 0xF).astype(np.uint8), (qv[:, 1::2] & 0xF).astype(np.uint8)
-    return (lo | (hi << 4)).astype(np.uint8), best_s.reshape(N, Kd // G).astype(np.float16), G
-
 HESS = {}
 if args.gptq and args.quant == "q4":
-    import sys as _s, os as _o
-    _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))
+    if NMEL != 80 or "dec.w" not in T or (args.tdt and NL != 1):  # ref/conformer_ref.py models the 80-mel CTC models only
+        raise SystemExit("--gptq supports 80-mel models with a CTC head and a 1-layer LSTM (not Parakeet 0.6B)")
     import gptq as GP
     HESS = GP.collect_hessians(args.nemo_dir, args.gptq, n_utts=args.gptq_utts, fold_ln=args.fold_ln,
                                f32=args.gptq_f32_hessian)
     print(f"GPTQ: collected {len(HESS)} Hessians from {args.gptq_utts} utterances of {args.gptq}")
 
 def q4_any(name, W, G):
+    G = pick_group(name, W.shape[1], G)
     if name in HESS:
-        G = pick_group(name, W.shape[1], G)
         qv, s = GP.gptq_q4(W, HESS[name].numpy(), G)
-        lo, hi = (qv[:, 0::2] & 0xF).astype(np.uint8), (qv[:, 1::2] & 0xF).astype(np.uint8)
-        return (lo | (hi << 4)).astype(np.uint8), s, G
-    return q4(W, G, name)
+        return pack4(qv), s, G
+    return q4(W, G)
 
 # ------------------------------------------------------------------ write
-hp = [L, d, H, e["ff_expansion_factor"] * d, K, 80, 512, 160, 400, len(vocab), len(vocab), C,
+hp = [L, d, H, e["ff_expansion_factor"] * d, K, NMEL, 512, 160, 400, len(vocab), len(vocab), C,
       1 if args.fold_ln else 0, SUBT, TDT_H, TDT_J]
-entries, blobs = [], []
-off = 0
-def add_blob(b):
-    global off
-    off = (off + 63) & ~63; start = off; blobs.append((start, b)); off += len(b); return start
-
+out = Writer()
 stats = {"f32": 0, "f16": 0, "i8": 0, "q4": 0}
 for name, (a, quant) in T.items():
     if quant and args.quant == "f16" and not any(s in name for s in keep):
-        h = a.astype(np.float16)
-        assert np.isfinite(h).all(), f"{name}: f16 overflow"
-        stats["f16"] += a.size
-        o1 = add_blob(h.tobytes()); entries.append((name, 4, a.shape, 0, o1, h.nbytes, 0, 0))
+        stats["f16"] += a.size; out.f16(name, a)
     elif quant and args.quant != "f32" and not any(s in name for s in keep):
         if args.quant == "q8" or any(s in name for s in keep8) or name.startswith("tdt."):
-            qv, s, G = q8(a); dt = 1
+            stats["i8"] += a.size; out.i8(name, a.shape, *q8(a))
         else:
-            qv, s, G = q4_any(name, a, args.group); dt = 2
-        stats["i8" if dt == 1 else "q4"] += a.size
-        o1 = add_blob(qv.tobytes()); o2 = add_blob(s.tobytes())
-        entries.append((name, dt, a.shape, G, o1, qv.nbytes, o2, s.nbytes))
+            stats["q4"] += a.size; out.i4(name, a.shape, *q4_any(name, a, args.group))
     else:
-        stats["f32"] += a.size
-        o1 = add_blob(a.tobytes()); entries.append((name, 0, a.shape, 0, o1, a.nbytes, 0, 0))
-vb = b"\0".join(t.encode() for t in vocab) + b"\0"
-o1 = add_blob(vb); entries.append(("vocab", 3, (len(vb),), 0, o1, len(vb), 0, 0))
-if args.tdt:
-    cb = bytes([msym, len(durs)] + durs)
-    o1 = add_blob(cb); entries.append(("tdt.cfg", 3, (len(cb),), 0, o1, len(cb), 0, 0))
-
-hdr = struct.pack("<4sII16I", b"TSTT", 2 if args.tdt else 1, len(entries), *hp)
-dir_size = 128 * len(entries)
-base = (len(hdr) + dir_size + 63) & ~63
-with open(args.out, "wb") as f:
-    f.write(hdr)
-    for name, dt, shape, G, o1, n1, o2, n2 in entries:
-        sh = list(shape) + [1] * (4 - len(shape))
-        f.write(struct.pack("<64sII4III QQQQ".replace(" ", ""), name.encode(), dt, len(shape), *sh, G, 0,
-                            base + o1, n1, (base + o2) if n2 else 0, n2))
-    f.write(b"\0" * (base - f.tell()))
-    for start, b in blobs:
-        f.write(b"\0" * (base + start - f.tell())); f.write(b)
+        stats["f32"] += a.size; out.f32(name, a)
+out.raw("vocab", b"\0".join(t.encode() for t in vocab) + b"\0")
+if args.tdt: out.raw("tdt.cfg", bytes([msym, len(durs)] + durs + ([NL] if NL != 1 else [])))
+size = out.write(args.out, 2 if args.tdt else 1, hp)
 if FALLBACK:
     ks = sorted({k for _, k in FALLBACK})
     print(f"NOTE: {len(FALLBACK)} int4 matrices use group 16 because K in {ks} is not a multiple of --group {args.group}:"
           f" {', '.join(n for n, _ in FALLBACK[:6])}{', ...' if len(FALLBACK) > 6 else ''}")
-print(f"wrote {args.out}: {len(entries)} tensors, params f32={stats['f32']} f16={stats['f16']} i8={stats['i8']} q4={stats['q4']}, "
-      f"{(base + off) / 1e6:.2f} MB")
+print(f"wrote {args.out}: {len(out.entries)} tensors, params f32={stats['f32']} f16={stats['f16']} i8={stats['i8']} q4={stats['q4']}, "
+      f"{size / 1e6:.2f} MB")

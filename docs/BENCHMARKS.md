@@ -300,6 +300,67 @@ are the same with and without it.
 tstt's base model loses 0.7 points on the 20 clips against whisper.cpp; on the 5 min file it is ahead. Peak memory
 includes memory-mapped weights. tstt has no beam search and no timestamps yet.
 
+## Parakeet TDT 0.6B (NVIDIA)
+
+tstt against three engines that run the same checkpoints, `nvidia/parakeet-tdt-0.6b-v2` (English) and
+`nvidia/parakeet-tdt-0.6b-v3` (25 European languages), each with its own published 8-bit file: tstt int8
+(`convert.py --quant q8 --fold-ln --tdt`, 623 / 646 MB), transcribe.cpp Q8_0 GGUF (730 / 740 MB), parakeet.cpp q8_0
+GGUF (904 / 941 MB) and sherpa-onnx's int8 ONNX export (631 / 642 MB). All decode greedy TDT in one process per run,
+model load excluded. "20 clips" is 156.5 s of LibriSpeech test-clean in 20 files; "5 min" is one 302.7 s file of
+LibriSpeech speech, given whole to every engine (no `--chunk` for tstt).
+
+**Machine:** AMD EPYC Turin VM, 8 cores (16 vCPUs), AVX-512 with VNNI, Ubuntu 22.04, gcc 11.4. Runs pinned to one
+vCPU per core, engines alternated within each round. transcribe.cpp 0.6.0 (`fcdf11c`) and parakeet.cpp `01abde8` (ggml
+0.13.0) built with `cmake -DCMAKE_BUILD_TYPE=Release` (native), CPU only; sherpa-onnx 2.0.4 prebuilt with ONNX Runtime
+1.28.2, through its C API with one stream per file. Compute seconds, best run:
+
+| Model | Audio | Threads | tstt | transcribe.cpp | parakeet.cpp | ONNX Runtime | tstt vs the next fastest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| v2 | 20 clips | 1 | **6.61** | 37.37 | 38.66 | 16.01 | 2.4× |
+| v2 | 20 clips | 4 | **2.02** | 9.48 | 10.32 | 6.71 | 3.3× |
+| v2 | 20 clips | 8 | **1.34** | 5.26 | 5.65 | 6.76 | 3.9× |
+| v2 | 5 min | 1 | **22.57** | 73.07 | 157.02 | 66.75 | 3.0× |
+| v2 | 5 min | 4 | **6.27** | 20.21 | 46.23 | 37.60 | 3.2× |
+| v2 | 5 min | 8 | **3.86** | 11.77 | 29.37 | 32.25 | 3.0× |
+| v3 | 20 clips | 1 | **6.96** | 38.68 | 40.74 | 15.31 | 2.2× |
+| v3 | 20 clips | 8 | **1.41** | 5.57 | 5.66 | 5.21 | 3.7× |
+| v3 | 5 min | 1 | **23.27** | 90.59 | 173.16 | 76.21 | 3.3× |
+| v3 | 5 min | 8 | **3.77** | 11.99 | 27.97 | 21.71 | 3.2× |
+
+The v3 8-thread rows were measured again on a quieter day (5 rounds); every engine ran faster than in the first run, so
+compare within a row, not across rows.
+
+Peak RSS, v2, 8 threads: on the 5 min file tstt 973 MiB, transcribe.cpp 2,372 MiB, ONNX Runtime 3,831 MiB, parakeet.cpp
+5,972 MiB; on one 10 s clip 618, 1,097, 796 and 953 MiB. tstt's figure includes the 594 MiB memory-mapped weights.
+
+**Accuracy.** WER after Whisper's `EnglishTextNormalizer`. On the benchmark files all four engines agree: v2 0.24% on
+the 20 clips and 0.13% on the 5 min file (ONNX Runtime 0.51%); v3 0.24 to 0.49% and 0.13%. On the full LibriSpeech test
+sets (`tools/bench.py acc`):
+
+| | test-clean | test-other |
+|---|---:|---:|
+| v2, tstt int8 | 1.63% | 3.20% |
+| v2, NVIDIA model card | 1.69% | 3.19% |
+| v3, tstt int8 | 1.93% | 3.55% |
+| v3, NVIDIA model card | 1.93% | 3.59% |
+
+Against NeMo itself (200 random clips, 100 from each test set): converted with `--quant f32`, tstt gives the same text
+as NeMo on 200 of 200 clips for both v2 and v3 (on one v2 clip, every layer's output is within 3e-5 of NeMo's,
+relative). The int8
+files give the same text on 178 (v2) and 166 (v3) of the 200; the rest differ by a comma, a capital or one word. The
+reference is NeMo's front end as of 2.4, which these checkpoints were trained with: NeMo 2.5 and later pad the
+spectrogram with zeros instead of reflecting and count one frame fewer, which moves a comma here and there.
+
+**Apple M2** (4 threads, v2, 20 clips): 2.46 s, the same text as on x86 except one comma.
+
+**Caveats.** The x86 machine is a shared cloud VM and other jobs ran during part of the measurements, so the table
+shows each engine's best run (3 runs for 1 thread and for v3, 8 for v2 at 4 and 8 threads); medians are 5 to 40%
+higher for every engine. transcribe.cpp always switches the 0.6B models to local attention (a 256-frame window each
+side), which changes nothing up to about 20 s and makes the 5 min file cheaper for it; the other three run full
+attention. sherpa-onnx's TDT pipeline uses three ONNX Runtime sessions, and its time barely changes between 4 and 8
+threads. parakeet.cpp's bench mode runs one untimed warm-up first; the others do not. tstt does not batch files
+together, and has no timestamps yet.
+
 ## WebAssembly
 
 The full engine compiled to WebAssembly (WASI), single-threaded, run in **Node** (Tiny model, int8, earlier build):

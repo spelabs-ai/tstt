@@ -44,7 +44,6 @@
 #if defined(__ARM_FEATURE_DOTPROD) && !defined(TSTT_NO_DOTPROD) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #define TSTT_SIMD_NAME "neon+dotprod+fp16"
 #define TSTT_USE_SDOT 1
-#define TSTT_USE_FP16 1 /* f16 GEMM (kernels.c gemm_f16) */
 #elif defined(__ARM_FEATURE_DOTPROD) && !defined(TSTT_NO_DOTPROD)
 #define TSTT_SIMD_NAME "neon+dotprod"
 #define TSTT_USE_SDOT 1
@@ -64,7 +63,6 @@ static inline vf vf_add(vf a, vf b) { return vaddq_f32(a, b); }
 static inline vf vf_sub(vf a, vf b) { return vsubq_f32(a, b); }
 static inline vf vf_mul(vf a, vf b) { return vmulq_f32(a, b); }
 static inline vf vf_div(vf a, vf b) { return vdivq_f32(a, b); }
-static inline vf vf_mul_s(vf a, float s) { return vmulq_n_f32(a, s); }
 static inline vf vf_abs(vf a) { return vabsq_f32(a); }
 static inline vf vf_max(vf a, vf b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
 static inline float vf_sum(vf a) { return vaddvq_f32(a); }
@@ -131,7 +129,6 @@ static inline vf vf_add(vf a, vf b) { return _mm_add_ps(a, b); }
 static inline vf vf_sub(vf a, vf b) { return _mm_sub_ps(a, b); }
 static inline vf vf_mul(vf a, vf b) { return _mm_mul_ps(a, b); }
 static inline vf vf_div(vf a, vf b) { return _mm_div_ps(a, b); }
-static inline vf vf_mul_s(vf a, float s) { return _mm_mul_ps(a, _mm_set1_ps(s)); }
 static inline vf vf_abs(vf a) { return _mm_andnot_ps(_mm_set1_ps(-0.f), a); }
 static inline vf vf_max(vf a, vf b) { return _mm_blendv_ps(b, a, _mm_cmp_ps(a, b, _CMP_GT_OQ)); }
 static inline float vf_sum(vf a) {
@@ -229,7 +226,6 @@ static inline vf vf_add(vf a, vf b) { return _mm_add_ps(a, b); }
 static inline vf vf_sub(vf a, vf b) { return _mm_sub_ps(a, b); }
 static inline vf vf_mul(vf a, vf b) { return _mm_mul_ps(a, b); }
 static inline vf vf_div(vf a, vf b) { return _mm_div_ps(a, b); }
-static inline vf vf_mul_s(vf a, float s) { return _mm_mul_ps(a, _mm_set1_ps(s)); }
 static inline vf vf_abs(vf a) { return _mm_andnot_ps(_mm_set1_ps(-0.f), a); }
 static inline vf vf_max(vf a, vf b) { return _mm_max_ps(a, b); } /* maxps is a > b ? a : b */
 static inline vf vf_hsum4(vf a, vf b, vf c, vf d) {
@@ -317,7 +313,6 @@ static inline vf vf_add(vf a, vf b) { return wasm_f32x4_add(a, b); }
 static inline vf vf_sub(vf a, vf b) { return wasm_f32x4_sub(a, b); }
 static inline vf vf_mul(vf a, vf b) { return wasm_f32x4_mul(a, b); }
 static inline vf vf_div(vf a, vf b) { return wasm_f32x4_div(a, b); }
-static inline vf vf_mul_s(vf a, float s) { return wasm_f32x4_mul(a, wasm_f32x4_splat(s)); }
 static inline vf vf_abs(vf a) { return wasm_f32x4_abs(a); }
 static inline vf vf_max(vf a, vf b) { return wasm_f32x4_pmax(b, a); } /* b < a ? a : b */
 static inline float vf_sum(vf a) {
@@ -396,7 +391,6 @@ static inline vf vf_add(vf a, vf b) { for (int i = 0; i < 4; i++) a.v[i] += b.v[
 static inline vf vf_sub(vf a, vf b) { for (int i = 0; i < 4; i++) a.v[i] -= b.v[i]; return a; }
 static inline vf vf_mul(vf a, vf b) { for (int i = 0; i < 4; i++) a.v[i] *= b.v[i]; return a; }
 static inline vf vf_div(vf a, vf b) { for (int i = 0; i < 4; i++) a.v[i] /= b.v[i]; return a; }
-static inline vf vf_mul_s(vf a, float s) { for (int i = 0; i < 4; i++) a.v[i] *= s; return a; }
 static inline vf vf_abs(vf a) { for (int i = 0; i < 4; i++) a.v[i] = fabsf(a.v[i]); return a; }
 static inline vf vf_max(vf a, vf b) { for (int i = 0; i < 4; i++) a.v[i] = a.v[i] > b.v[i] ? a.v[i] : b.v[i]; return a; }
 static inline float vf_sum(vf a) { return (a.v[0] + a.v[1]) + (a.v[2] + a.v[3]); }

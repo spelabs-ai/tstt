@@ -16,8 +16,10 @@ Exact FP64/FP32 offline folds:
   - decoder cross_attention.{k,v}_proj @ encoder_bridge -> d{i}.x.{k,v}.w [d_dec, d_enc] (saves 2.9M params + 1 GEMM)
 RMSNorm weights are kept unfolded; embed_tokens / lm_head are tied into one matrix (d.emb.w, q8 even in --quant q4).
 """
-import argparse, json, math, os, struct
+import argparse, json, math, os, struct, sys
 import numpy as np, torch
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tstt_io import Writer, q4, q8
 
 
 def slaney_mel_filter_bank(n_fft: int, n_mels: int, sr: int = 16000) -> np.ndarray:
@@ -86,33 +88,6 @@ def load_safetensors(path: str):
                 raise RuntimeError(f"unsupported dtype {dt} for {k}")
             out[k] = arr
     return out
-
-
-def q8(W: np.ndarray):
-    s = np.abs(W).max(1, keepdims=True) / 127.0
-    s[s == 0] = 1.0
-    return np.clip(np.round(W / s), -127, 127).astype(np.int8), s.astype(np.float32), W.shape[1]
-
-
-def q4(W: np.ndarray, G: int):
-    N, Kd = W.shape
-    assert Kd % G == 0, f"K={Kd} not divisible by G={G}"
-    Wg = W.reshape(N, Kd // G, G)
-    amax = np.abs(Wg).max(2, keepdims=True)
-    amax[amax == 0] = 1e-8
-    best_s, best_e = None, None
-    for f in np.linspace(0.70, 1.0, 16):
-        s = (amax * f / 7.0).astype(np.float16).astype(np.float32)
-        e = ((np.clip(np.round(Wg / s), -8, 7) * s - Wg) ** 2).sum(2, keepdims=True)
-        if best_e is None:
-            best_s, best_e = s, e
-        else:
-            m = e < best_e
-            best_s = np.where(m, s, best_s)
-            best_e = np.where(m, e, best_e)
-    qv = np.clip(np.round(Wg / best_s), -8, 7).astype(np.int8).reshape(N, Kd)
-    lo, hi = (qv[:, 0::2] & 0xF).astype(np.uint8), (qv[:, 1::2] & 0xF).astype(np.uint8)
-    return (lo | (hi << 4)).astype(np.uint8), best_s.reshape(N, Kd // G).astype(np.float16), G
 
 
 def main():
@@ -334,69 +309,31 @@ def main():
     print(f"Max RMSNorm gain max/median ratio: {max_norm_ratio[0]:.2f}x ({max_norm_ratio[1]})")
 
     # Quantize & serialize
-    entries, blobs = [], []
-    off = 0
-    def add_blob(b: bytes) -> int:
-        nonlocal off
-        off = (off + 63) & ~63
-        start = off
-        blobs.append((start, b))
-        off += len(b)
-        return start
-
+    W = Writer()
     stats = {"f32": 0, "f16": 0, "i8": 0, "q4": 0}
     f16_subnorm = 0
     for name, (a, quant) in T.items():
         if quant and (args.quant == "f16" or (args.emb_f16 and name == "d.emb.w")):
-            h = a.astype("<f2")
-            assert np.isfinite(h).all(), f"{name}: f16 overflow"
             f16_subnorm += int(((a != 0) & (np.abs(a) < 6.103515625e-5)).sum())
             stats["f16"] += a.size
-            o1 = add_blob(h.tobytes())
-            entries.append((name, 4, a.shape, 0, o1, h.nbytes, 0, 0))
+            W.f16(name, a)
         elif quant and args.quant != "f32":
-            use_q8 = (
-                args.quant == "q8"
-                or name == "d.emb.w"
-                or (args.keep_dec_q8 and name.startswith("d"))
-            )
-            if use_q8:
-                qv, s, G = q8(a)
-                s = s.astype("<f4")
-                dt = 1
+            if args.quant == "q8" or name == "d.emb.w" or (args.keep_dec_q8 and name.startswith("d")):
                 stats["i8"] += a.size
-                o1 = add_blob(qv.tobytes())
-                o2 = add_blob(s.tobytes())
-                entries.append((name, dt, a.shape, G, o1, qv.nbytes, o2, s.nbytes))
-                if args.rowsums:
-                    ws = qv.astype(np.int32).sum(axis=1).astype("<i4")
-                    ows = add_blob(ws.tobytes())
-                    entries.append((name + ".ws", 3, (ws.nbytes,), 0, ows, ws.nbytes, 0, 0))
+                W.i8(name, a.shape, *q8(a), rowsums=args.rowsums)
             else:
-                qv, s, G = q4(a, args.group)
-                s = s.astype("<f2")
-                dt = 2
                 stats["q4"] += a.size
-                o1 = add_blob(qv.tobytes())
-                o2 = add_blob(s.tobytes())
-                entries.append((name, dt, a.shape, G, o1, qv.nbytes, o2, s.nbytes))
+                W.i4(name, a.shape, *q4(a, args.group))
         else:
-            a_le = a.astype("<f4")
             stats["f32"] += a.size
-            o1 = add_blob(a_le.tobytes())
-            entries.append((name, 0, a.shape, 0, o1, a_le.nbytes, 0, 0))
+            W.f32(name, a)
 
     if stats["f16"] > 0:
         print(f"f16 subnormal/zeroed weights (< 6.1e-5): {f16_subnorm:,} / {stats['f16']:,} ({100*f16_subnorm/stats['f16']:.2f}%)")
 
     # Vocab + token metadata + versioned cohere.cfg
-    vb = b"\0".join(p.encode("utf-8") for p in vocab) + b"\0"
-    o1 = add_blob(vb)
-    entries.append(("vocab", 3, (len(vb),), 0, o1, len(vb), 0, 0))
-
-    tmb = tok_meta.astype("<u2").tobytes()
-    o1 = add_blob(tmb)
-    entries.append(("tok.meta", 3, (len(tmb),), 0, o1, len(tmb), 0, 0))
+    W.raw("vocab", b"\0".join(p.encode("utf-8") for p in vocab) + b"\0")
+    W.raw("tok.meta", tok_meta.astype("<u2").tobytes())
 
     cfg_hdr = struct.pack(
         "<30I4fI",
@@ -411,27 +348,13 @@ def main():
         struct.pack("<4sI", code.encode("ascii").ljust(4, b"\0")[:4], tid)
         for code, tid in lang_entries
     )
-    cb = cfg_hdr + cfg_langs
-    o1 = add_blob(cb)
-    entries.append(("cohere.cfg", 3, (len(cb),), 0, o1, len(cb), 0, 0))
+    W.raw("cohere.cfg", cfg_hdr + cfg_langs)
 
     # Version 3 header (76 bytes)
     hp = [L_enc, d_enc, H_enc, dff_enc, ksz, n_mel, n_fft, hop, win, V, C, L_dec, d_dec, H_dec, H_kv_dec, dff_dec]
-    hdr = struct.pack("<4sII16I", b"TSTT", 3, len(entries), *hp)
-    dir_size = 128 * len(entries)
-    base = (len(hdr) + dir_size + 63) & ~63
-    with open(args.out, "wb") as f:
-        f.write(hdr)
-        for name, dt, shape, G, o1, n1, o2, n2 in entries:
-            sh = list(shape) + [1] * (4 - len(shape))
-            f.write(struct.pack("<64sII4IIIQQQQ", name.encode(), dt, len(shape), *sh, G, 0,
-                                base + o1, n1, (base + o2) if n2 else 0, n2))
-        f.write(b"\0" * (base - f.tell()))
-        for start, b in blobs:
-            f.write(b"\0" * (base + start - f.tell()))
-            f.write(b)
-    print(f"wrote {args.out}: {len(entries)} tensors, params f32={stats['f32']:,} f16={stats['f16']:,} "
-          f"i8={stats['i8']:,} q4={stats['q4']:,}, {(base + off) / 1e6:.2f} MB")
+    size = W.write(args.out, 3, hp)
+    print(f"wrote {args.out}: {len(W.entries)} tensors, params f32={stats['f32']:,} f16={stats['f16']:,} "
+          f"i8={stats['i8']:,} q4={stats['q4']:,}, {size / 1e6:.2f} MB")
 
 
 if __name__ == "__main__":

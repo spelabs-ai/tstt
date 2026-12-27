@@ -1094,17 +1094,8 @@ static int whisper_transcribe_batch(const tstt_model *m, tstt_state *st, const f
     const whisper_model_t *c = m->whisper;
     whisper_layout_t lo;
     if (whisper_plan(m, n, st->nthreads, &lo)) return -1;
-    if (lo.total + 64 > st->arena_cap && !(st->arena_ext && lo.total <= st->arena_cap)) { /* external arenas are 64-byte aligned */
-        if (st->arena_ext) return -1;
-        free(st->arena);
-        st->arena_cap = 0;
-        if (!(st->arena = (uint8_t *)malloc(lo.total + 64))) return -1;
-        st->arena_cap = lo.total + 64;
-    }
-    uint8_t *ap = (uint8_t *)(((uintptr_t)st->arena + 63) & ~(uintptr_t)63);
-#ifdef TSTT_POISON_ARENA
-    memset(ap, 0xff, lo.total);
-#endif
+    uint8_t *ap = arena_get(st, lo.total);
+    if (!ap) return -1;
     const int T = c->T_enc, d = c->d;
     wseq_t seqs[WHISPER_BATCH];
     memset(seqs, 0, sizeof seqs);

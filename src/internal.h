@@ -197,18 +197,14 @@ void tstt_parallel_for(tstt_pool *p, int n, int align, int grain, void (*fn)(voi
 #define TSTT_MEL_SCRATCH_FLOATS 1281 /* 512 (frame) + 257 (power) + 256 (re) + 256 (im) */
 int tstt_mel_frames(int L); /* number of mel frames for L samples (0 if L < 2) */
 #define TSTT_NMEL_MAX 128 /* NeMo front end: 80 or 128 mel bins */
-int tstt_mel(const float *window, const float *fb, const float *audio, int L, int n_mel, float *mel); /* mel: [frames][n_mel] */
-void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1, float *mel);
-/* Same as tstt_mel_range, using caller-provided scratch (TSTT_MEL_SCRATCH_FLOATS floats) to keep the C stack small. */
+/* Log-mel of frames [t0, t1) using caller scratch (TSTT_MEL_SCRATCH_FLOATS floats, keeps the C stack small);
+ * zero_pad = 0: NeMo reflect padding, 1: Cohere constant zero padding. */
 void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1, float *mel,
-                      float *scr);
+                      float *scr, int zero_pad);
 void tstt_mel_normalize(float *mel, int T, int n_mel);
 void tstt_frontend_init(void);
 #ifdef TSTT_COHERE
 int tstt_mel_frames_cohere(int L);
-void tstt_mel_range_cohere_s(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1,
-                             float *mel, float *scr);
-void tstt_mel_normalize_n(float *mel, int T, int n_mel);
 #endif
 #ifdef TSTT_WHISPER
 #define TSTT_WMEL_SCRATCH_FLOATS 1401 /* 400 (frame) + 201 (power) + 2 x (200 re + 200 im) */

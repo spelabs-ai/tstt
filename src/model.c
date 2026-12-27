@@ -1188,11 +1188,11 @@ static void attention(const tstt_model *m, tstt_state *st, const layer_t *l, con
     linear_add(st, &l->o, w->att, NULL, T, out, x); /* x += output projection */
 }
 
-typedef struct { const tstt_model *m; const layer_t *l; const float *x; float *o; int T; qbuf_t *q; int u8; } dwjob_t;
+typedef struct { const tstt_model *m; const float *x, *dw_w, *dw_b; float *o; int T, d, ksz; qbuf_t *q; int u8; } dwjob_t;
 static void dw_rows(void *a, int t0, int t1) {
     const dwjob_t *j = (const dwjob_t *)a;
-    const int d = j->m->d;
-    j->m->k->dwconv(j->x, j->T, d, j->m->ksz, j->l->dw_w, j->l->dw_b, j->o, t0, t1);
+    const int d = j->d;
+    j->m->k->dwconv(j->x, j->T, d, j->ksz, j->dw_w, j->dw_b, j->o, t0, t1);
     if (!j->q) return;
     /* fused: SiLU and pw2's input quantization of these rows while they are in cache (same values as silu_par +
      * tstt_gemm's quantization: both are per element / per row) */
@@ -1201,18 +1201,20 @@ static void dw_rows(void *a, int t0, int t1) {
     (j->u8 ? j->m->k->quantize_rows_u8 : j->m->k->quantize_rows)(o, t1 - t0, d, j->q->xq + (size_t)t0 * d, j->q->xs + t0);
 }
 
-static void conv_module(const tstt_model *m, tstt_state *st, const layer_t *l, const float *h, int T, work_t *w, float *out,
-                        float *x) {
-    const int d = m->d;
-    linear(st, &l->pw1, h, T, w->big);                               /* [T][2d] */
-    ew_t e = {m, w->big, 0, 0, 0, w->q, d};
+/* Conformer convolution module (FastConformer and Cohere encoders): x += pw2(silu(dwconv(glu(pw1(h))))).
+ * big [T][2d], q, k [T][d] are work buffers; out [T][d] receives pw2's output before the residual add. */
+static void conv_block(const tstt_model *m, tstt_state *st, const lin_t *pw1, const lin_t *pw2, const float *dw_w,
+                       const float *dw_b, int d, int ksz, const float *h, int T, float *big, float *q, float *k, float *out,
+                       float *x) {
+    linear(st, pw1, h, T, big);                                      /* [T][2d] */
+    ew_t e = {m, big, 0, 0, 0, q, d};
     tstt_parallel_for(st->ctx.pool, T, 1, 4, glu_rows, &e);          /* a * sigmoid(b) over channels */
-    const int fuse = tstt_gemm_q8(&l->pw2.w);
+    const int fuse = tstt_gemm_q8(&pw2->w);
     if (fuse && tstt_qbuf_reserve(&st->ctx.qa, T, d)) { st->err = 1; return; }
-    dwjob_t dj = {m, l, w->q, w->k, T, fuse ? &st->ctx.qa : NULL, tstt_gemm_u8(&st->ctx, &l->pw2.w)};
+    dwjob_t dj = {m, q, dw_w, dw_b, k, T, d, ksz, fuse ? &st->ctx.qa : NULL, tstt_gemm_u8(&st->ctx, &pw2->w)};
     tstt_parallel_for(st->ctx.pool, T, 1, 4, dw_rows, &dj);          /* depthwise conv (BatchNorm folded) [+ SiLU, quantize] */
-    if (!fuse) silu_par(m, st, w->k, T * d);
-    linear_add(st, &l->pw2, w->k, fuse ? &st->ctx.qa : NULL, T, out, x); /* x += pw2 */
+    if (!fuse) silu_par(m, st, k, T * d);
+    linear_add(st, pw2, k, fuse ? &st->ctx.qa : NULL, T, out, x);    /* x += pw2 */
 }
 
 /* macaron FFN: x += linear2(silu(linear1(h))) (0.5 folded into linear2). Fused: linear1, SiLU and linear2's input
@@ -1235,11 +1237,12 @@ static void norm(const tstt_model *m, tstt_state *st, const ln_t *ln, float *x, 
     tstt_parallel_for(st->ctx.pool, T, 1, 8, ln_rows, &e);
 }
 
-typedef struct { const tstt_model *m; const float *audio; int L, Tm, chunk; float *mel, *scr; } meljob_t;
-static void mel_task(void *a, int task, int th) {
+typedef struct { const tstt_model *m; const float *audio; int L, Tm, chunk, n_mel, zero_pad; float *mel, *scr; } meljob_t;
+static void mel_task(void *a, int task, int th) { /* NeMo and Cohere front ends */
     const meljob_t *j = (const meljob_t *)a;
     const int t0 = task * j->chunk, t1 = t0 + j->chunk < j->Tm ? t0 + j->chunk : j->Tm;
-    tstt_mel_range_s(j->m->window, j->m->fb, j->audio, j->L, j->m->nmel, t0, t1, j->mel, j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
+    tstt_mel_range_s(j->m->window, j->m->fb, j->audio, j->L, j->n_mel, t0, t1, j->mel,
+                     j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS, j->zero_pad);
 }
 
 /* ------------------------------------------------------------------ decoding */
@@ -1383,6 +1386,26 @@ static size_t tdt_greedy(const tstt_model *m, tstt_state *st, const float *x, in
 static size_t tdt_scratch(const tstt_model *m) { (void)m; return 0; }
 #endif
 
+/* The state's work arena with at least total bytes, 64-byte aligned (grown with malloc unless caller-provided);
+ * NULL if a caller-provided arena is too small or malloc fails. */
+static uint8_t *arena_get(tstt_state *st, size_t total) {
+    if (st->arena_ext) {
+        uint8_t *a = (uint8_t *)(((uintptr_t)st->arena + 63) & ~(uintptr_t)63);
+        return (size_t)(a - st->arena) + total <= st->arena_cap ? a : NULL;
+    }
+    if (total + 64 > st->arena_cap) {
+        free(st->arena);
+        st->arena_cap = 0;
+        if (!(st->arena = (uint8_t *)malloc(total + 64))) return NULL;
+        st->arena_cap = total + 64;
+    }
+    uint8_t *a = (uint8_t *)(((uintptr_t)st->arena + 63) & ~(uintptr_t)63);
+#ifdef TSTT_POISON_ARENA
+    memset(a, 0xff, total);
+#endif
+    return a;
+}
+
 /* carve n bytes (64-byte aligned) from the arena */
 static void *carve(uint8_t **p, size_t bytes) {
     void *r = *p;
@@ -1509,17 +1532,8 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
     layout_t lo;
     const int lr = calc_layout(m, n_samples, st->nthreads, st->pc_T, want_dump, &lo);
     if (lr <= 0) return lr;
-    if (lo.total > st->arena_cap) {
-        if (st->arena_ext) return -1; /* caller-provided fixed arena is too small */
-        free(st->arena);
-        st->arena_cap = 0;
-        if (!(st->arena = (uint8_t *)malloc(lo.total))) return -1;
-        st->arena_cap = lo.total;
-    }
-    uint8_t *arena = st->arena;
-#ifdef TSTT_POISON_ARENA
-    memset(arena, 0xff, lo.total);
-#endif
+    uint8_t *arena = arena_get(st, lo.total);
+    if (!arena) return -1;
     const int T = lo.T, d = m->d, H = m->H, V = m->n_vocab + 1, NH = lo.NH, NT = lo.NT;
     const size_t Td = lo.Td, P = lo.P, F = sizeof(float);
     work_t w;
@@ -1540,7 +1554,7 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         if (NT < 2 || lo.Tm < 2 * grain) ntasks = 1;
         else if (ntasks > 4 * NT) ntasks = 4 * NT;
         const int chunk = (lo.Tm + ntasks - 1) / ntasks;
-        meljob_t mj = {m, audio, n_samples, lo.Tm, chunk, mel, mscr};
+        meljob_t mj = {m, audio, n_samples, lo.Tm, chunk, m->nmel, 0, mel, mscr};
         tstt_pool_run(st->ctx.pool, (lo.Tm + chunk - 1) / chunk, mel_task, &mj);
         tstt_mel_normalize(mel, lo.Tm, m->nmel);
     }
@@ -1601,7 +1615,7 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         }
         PB(4); attention(m, st, l, w.h, w.pe, T, &w, tmp, x); PE(4);
         norm(m, st, &l->conv_ln, x, T, d, w.h);
-        PB(5); conv_module(m, st, l, w.h, T, &w, tmp, x); PE(5);
+        PB(5); conv_block(m, st, &l->pw1, &l->pw2, l->dw_w, l->dw_b, m->d, m->ksz, w.h, T, w.big, w.q, w.k, tmp, x); PE(5);
         PB(7); norm(m, st, &l->ffn_ln[1], x, T, d, w.h); PE(7);
         PB(3); ffn(m, st, &l->ffn1[1], &l->ffn2[1], w.h, T, &w, x); PE(3);
         norm(m, st, &l->out_ln, x, T, d, x);

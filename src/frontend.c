@@ -79,27 +79,46 @@ static inline float pre(const float *x, int L, int j) {
     return j == 0 ? x[0] : x[j] - 0.97f * x[j - 1];
 }
 
+/* Non-zero bin range [lo, hi) of each mel filter row (nbin bins per row). */
+static void fb_ranges(const float *fb, int nbin, int n_mel, uint16_t *lo, uint16_t *hi) {
+    for (int m = 0; m < n_mel; m++) {
+        lo[m] = (uint16_t)nbin, hi[m] = 0;
+        for (int k = 0; k < nbin; k++)
+            if (fb[m * nbin + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
+    }
+}
+#ifdef TSTT_COHERE
+#define LOHI_MAX 256 /* Cohere allows up to 256 mel bins */
+#else
+#define LOHI_MAX TSTT_NMEL_MAX
+#endif
+
 /* Log-mel of frames [t0, t1) into mel [T][n_mel] (rows t0..t1-1), before normalization. Frames are independent, so
- * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack small for MCUs). */
+ * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack small for MCUs).
+ * zero_pad = 0: NeMo (reflect padding, see pre()); 1: Cohere (constant zero padding). */
 void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1, float *mel,
-                      float *scr) {
+                      float *scr, int zero_pad) {
     const int pad = NFFT / 2;
     float *fr = scr, *pw = fr + NFFT, *re = pw + NBIN, *im = re + NC;
-    uint16_t lo[TSTT_NMEL_MAX], hi[TSTT_NMEL_MAX]; /* non-zero range of each mel filter (512 bytes on stack) */
-    if (n_mel > TSTT_NMEL_MAX) return;
-    for (int m = 0; m < n_mel; m++) {
-        lo[m] = NBIN, hi[m] = 0;
-        for (int k = 0; k < NBIN; k++)
-            if (fb[m * NBIN + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
-    }
+    uint16_t lo[LOHI_MAX], hi[LOHI_MAX];
+    if (n_mel > LOHI_MAX) return;
+    fb_ranges(fb, NBIN, n_mel, lo, hi);
     const int woff = (NFFT - WIN) / 2;
     for (int t = t0; t < t1; t++) {
         const int j0 = t * HOP + woff - pad; /* first signal index of this window */
         memset(fr, 0, sizeof(float) * NFFT);
         if (j0 >= 1 && j0 + WIN <= L)
             for (int n = 0; n < WIN; n++) fr[woff + n] = (audio[j0 + n] - 0.97f * audio[j0 + n - 1]) * window[n];
-        else
+        else if (!zero_pad)
             for (int n = 0; n < WIN; n++) fr[woff + n] = pre(audio, L, j0 + n) * window[n];
+        else
+            for (int n = 0; n < WIN; n++) {
+                const int j = j0 + n;
+                float v = 0.f;
+                if (j == 0 && L > 0) v = audio[0];
+                else if (j > 0 && j < L) v = audio[j] - 0.97f * audio[j - 1];
+                fr[woff + n] = v * window[n];
+            }
         power512(fr, pw, re, im);
         for (int m = 0; m < n_mel; m++) {
             const float *w = fb + m * NBIN;
@@ -108,10 +127,6 @@ void tstt_mel_range_s(const float *window, const float *fb, const float *audio, 
             mel[(size_t)t * n_mel + m] = logf(acc + 5.9604644775390625e-08f); /* 2^-24 */
         }
     }
-}
-void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1, float *mel) {
-    float scr[TSTT_MEL_SCRATCH_FLOATS];
-    tstt_mel_range_s(window, fb, audio, L, n_mel, t0, t1, mel, scr);
 }
 
 /* per-feature mean/std normalization over the T frames, in place */
@@ -135,72 +150,11 @@ void tstt_mel_normalize(float *mel, int T, int n_mel) {
     }
 }
 
-/* audio: L samples in [-1,1]. Writes tstt_mel_frames(L) frames into mel [T][n_mel] (caller-allocated). Returns T. */
-int tstt_mel(const float *window, const float *fb, const float *audio, int L, int n_mel, float *mel) {
-    const int T = tstt_mel_frames(L);
-    if (T == 0) return 0;
-    fft_init();
-    tstt_mel_range(window, fb, audio, L, n_mel, 0, T, mel);
-    tstt_mel_normalize(mel, T, n_mel);
-    return T;
-}
-
 #ifdef TSTT_COHERE
-/* Cohere Transcribe 2 front-end (CohereAsrFeatureExtractor):
- * pre-emphasis 0.97 -> STFT (n_fft 512, hop 160, win 400 Hann periodic=False, center=True with CONSTANT zero padding!)
- * -> power spectrum -> n_mel (128) Slaney mel -> log(x + 2^-24) -> per-feature mean/std over T = L / 160 valid frames.
- * Clips with L < 320 produce T <= 1 frames (variance would divide by T-1 = 0), so return 0. */
+/* Cohere Transcribe 2 front-end (CohereAsrFeatureExtractor): as NeMo's, but center=True with CONSTANT zero padding
+ * (tstt_mel_range_s with zero_pad = 1), n_mel 128, and T = L / 160 valid frames. Clips with L < 320 produce T <= 1
+ * frames (variance would divide by T-1 = 0), so return 0. */
 int tstt_mel_frames_cohere(int L) { return L < 2 * HOP ? 0 : L / HOP; }
-
-void tstt_mel_range_cohere_s(const float *window, const float *fb, const float *audio, int L, int n_mel, int t0, int t1,
-                             float *mel, float *scr) {
-    const int pad = NFFT / 2;
-    float *fr = scr, *pw = fr + NFFT, *re = pw + NBIN, *im = re + NC;
-    uint16_t lo[256], hi[256];
-    if (n_mel > 256) return;
-    for (int m = 0; m < n_mel; m++) {
-        lo[m] = NBIN, hi[m] = 0;
-        for (int k = 0; k < NBIN; k++)
-            if (fb[m * NBIN + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
-    }
-    const int woff = (NFFT - WIN) / 2;
-    for (int t = t0; t < t1; t++) {
-        const int j0 = t * HOP + woff - pad;
-        memset(fr, 0, sizeof(float) * NFFT);
-        if (j0 >= 1 && j0 + WIN <= L) {
-            for (int n = 0; n < WIN; n++) fr[woff + n] = (audio[j0 + n] - 0.97f * audio[j0 + n - 1]) * window[n];
-        } else {
-            for (int n = 0; n < WIN; n++) {
-                const int j = j0 + n;
-                float v = 0.f;
-                if (j == 0 && L > 0) v = audio[0];
-                else if (j > 0 && j < L) v = audio[j] - 0.97f * audio[j - 1];
-                fr[woff + n] = v * window[n];
-            }
-        }
-        power512(fr, pw, re, im);
-        for (int m = 0; m < n_mel; m++) {
-            const float *w = fb + m * NBIN;
-            float acc = 0.f;
-            for (int k = lo[m]; k < hi[m]; k++) acc += w[k] * pw[k];
-            mel[(size_t)t * n_mel + m] = logf(acc + 5.9604644775390625e-08f);
-        }
-    }
-}
-
-void tstt_mel_normalize_n(float *mel, int T, int n_mel) {
-    for (int m = 0; m < n_mel; m++) {
-        double mean = 0, var = 0;
-        for (int t = 0; t < T; t++) mean += mel[(size_t)t * n_mel + m];
-        mean /= T;
-        for (int t = 0; t < T; t++) {
-            double d = mel[(size_t)t * n_mel + m] - mean;
-            var += d * d;
-        }
-        float sd = (float)sqrt(var / (T > 1 ? T - 1 : 1)) + 1e-5f;
-        for (int t = 0; t < T; t++) mel[(size_t)t * n_mel + m] = (float)((mel[(size_t)t * n_mel + m] - mean) / sd);
-    }
-}
 #endif
 
 #ifdef TSTT_WHISPER
@@ -254,11 +208,7 @@ void tstt_mel_range_whisper(const float *window, const float *fb, const float *a
     float *fr = scr, *pw = fr + WFFT, *re = pw + WB, *im = re + WNC, *tr = im + WNC, *ti = tr + WNC;
     uint16_t lo[256], hi[256];
     if (n_mel > 256) return;
-    for (int m = 0; m < n_mel; m++) {
-        lo[m] = WB, hi[m] = 0;
-        for (int k = 0; k < WB; k++)
-            if (fb[m * WB + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
-    }
+    fb_ranges(fb, WB, n_mel, lo, hi);
     for (int t = t0; t < t1; t++) {
         const int j0 = t * HOP - WFFT / 2;
         for (int n = 0; n < WFFT; n++) {

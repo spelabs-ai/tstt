@@ -19,7 +19,8 @@ import argparse, json, math, os, re, struct, sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from convert_cohere import load_safetensors, q4, q8, slaney_mel_filter_bank
+from convert_cohere import load_safetensors, slaney_mel_filter_bank
+from tstt_io import Writer, q4, q8
 
 CFG_FIELDS = ("cfg_ver", "arch", "L_enc", "d", "H_enc", "dff_enc", "n_mel", "n_fft", "hop", "win", "n_ctx_enc",
               "L_dec", "H_dec", "dff_dec", "n_ctx_dec", "V", "multilingual", "sot", "eot", "transcribe", "translate",
@@ -140,28 +141,17 @@ def main():
     left = [k for k in sd if k not in used and k not in ("model.proj_out.weight",)]
     assert not left, f"unused checkpoint tensors: {left[:5]}"
 
-    entries, blobs, off = [], [], 0
-    def add(b):
-        nonlocal off
-        off = (off + 63) & ~63
-        blobs.append((off, b)); s = off; off += len(b)
-        return s
-    def raw(name, b):
-        entries.append((name, 3, (len(b),), 0, add(b), len(b), 0, 0))
+    W = Writer()
+    raw = W.raw
     for name, (a, quant) in T.items():
         if not quant or args.quant == "f32" or (args.keep_f32 and re.search(args.keep_f32, name)):
-            b = a.astype("<f4").tobytes()
-            entries.append((name, 0, a.shape, 0, add(b), len(b), 0, 0))
+            W.f32(name, a)
         elif args.quant == "f16":
-            h = a.astype("<f2"); assert np.isfinite(h).all(), f"{name}: f16 overflow"
-            entries.append((name, 4, a.shape, 0, add(h.tobytes()), h.nbytes, 0, 0))
+            W.f16(name, a)
         elif args.quant == "q8" or name == "d.emb.w":
-            qv, s, G = q8(a); s = s.astype("<f4")
-            entries.append((name, 1, a.shape, G, add(qv.tobytes()), qv.nbytes, add(s.tobytes()), s.nbytes))
-            if args.rowsums: raw(name + ".ws", qv.astype(np.int32).sum(1).astype("<i4").tobytes())
+            W.i8(name, a.shape, *q8(a), rowsums=args.rowsums)
         else:
-            qv, s, G = q4(a, args.group); s = s.astype("<f2")
-            entries.append((name, 2, a.shape, G, add(qv.tobytes()), qv.nbytes, add(s.tobytes()), s.nbytes))
+            W.i4(name, a.shape, *q4(a, args.group))
     raw("tok.bytes", b"".join(bytes([len(t)]) + t for t in toks))
     vals = dict(cfg_ver=1, arch=1, L_enc=L_enc, d=d, H_enc=H_enc, dff_enc=dff_enc, n_mel=n_mel, n_fft=n_fft, hop=hop,
                 win=n_fft, n_ctx_enc=n_ctx_enc, L_dec=L_dec, H_dec=H_dec, dff_dec=dff_dec, n_ctx_dec=n_ctx_dec, V=V,
@@ -174,17 +164,8 @@ def main():
     raw("whisper.cfg", cb)
 
     hp = [L_enc, d, H_enc, dff_enc, 0, n_mel, n_fft, hop, n_fft, V, n_ctx_enc, L_dec, H_dec, dff_dec, n_ctx_dec, 0]
-    base = (76 + 128 * len(entries) + 63) & ~63
-    with open(args.out, "wb") as f:
-        f.write(struct.pack("<4sII16I", b"TSTT", 4, len(entries), *hp))
-        for name, dt, shape, G, o1, n1, o2, n2 in entries:
-            sh = list(shape) + [1] * (4 - len(shape))
-            f.write(struct.pack("<64sII4IIIQQQQ", name.encode(), dt, len(shape), *sh, G, 0, base + o1, n1,
-                                (base + o2) if n2 else 0, n2))
-        for start, b in blobs:
-            f.write(b"\0" * (base + start - f.tell()))
-            f.write(b)
-    print(f"wrote {args.out}: {len(entries)} tensors, {(base + off) / 1e6:.2f} MB")
+    size = W.write(args.out, 4, hp)
+    print(f"wrote {args.out}: {len(W.entries)} tensors, {size / 1e6:.2f} MB")
 
 
 if __name__ == "__main__":

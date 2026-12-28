@@ -168,6 +168,71 @@ int main(int argc, char **argv) {
         char small[3];
         if (tstt_transcribe(m, audio, 16000, small, sizeof small) < 0 || strlen(small) > 2) { printf("FAIL: small output buffer\n"); failures++; }
         if (tstt_transcribe(m, audio, 16000, NULL, 0) < 0) { printf("FAIL: NULL output with cap 0\n"); failures++; }
+        if (tstt_set_beam(NULL, 4) != -1 || tstt_set_beam(m, 0) != -1 ||
+            tstt_set_beam(m, TSTT_MAX_BEAM + 1) != -1 || tstt_set_beam(m, 1) != 0 ||
+            tstt_set_hotwords(NULL, "a", 1.5f) != -1 || tstt_set_hotwords(m, "a", -0.1f) != -1 ||
+            tstt_set_hotwords(m, "a", NAN) != -1 || tstt_set_hotwords(m, "a", INFINITY) != -1) {
+            printf("FAIL: beam/hotword API bounds\n");
+            failures++;
+        }
+        if (entry(img, "tdt.cfg") >= 0 || entry(img, "whisper.cfg") >= 0 || entry(img, "cohere.cfg") >= 0) {
+            if (tstt_set_beam(m, 4) != -1 || tstt_set_hotwords(m, "a", 1.5f) != -1 ||
+                tstt_set_hotwords(m, NULL, 0.0f) != 0) {
+                printf("FAIL: beam/hotwords accepted on non-CTC model\n");
+                failures++;
+            }
+        } else {
+            char t_g1[sizeof text], t_g2[sizeof text], t_b[sizeof text], t_ar[sizeof text], t_hw[sizeof text];
+            if (tstt_transcribe(m, audio, 16000, t_g1, sizeof t_g1) < 0 ||
+                tstt_set_beam(m, 4) != 0 ||
+                tstt_transcribe(m, audio, 16000, t_b, sizeof t_b) < 0) {
+                printf("FAIL: CTC beam transcribe\n");
+                failures++;
+            }
+            const size_t need = tstt_state_arena_bytes(m, 16000, 1);
+            void *ar = NULL;
+            tstt_state *st = tstt_state_new(m);
+            if (!need || !st || posix_memalign(&ar, 64, need) || tstt_state_set_arena(st, ar, need) ||
+                tstt_transcribe_state(m, st, audio, 16000, t_ar, sizeof t_ar) < 0 || strcmp(t_b, t_ar)) {
+                printf("FAIL: CTC beam fixed arena\n");
+                failures++;
+            }
+            if (tstt_state_set_arena(st, ar, need - 64) ||
+                tstt_transcribe_state(m, st, audio, 16000, t_ar, sizeof t_ar) != -1) {
+                printf("FAIL: undersized beam arena not rejected\n");
+                failures++;
+            }
+            tstt_state_free(st);
+            free(ar);
+            /* Hotwords: unrelated/OOV word and zero-bonus leave output unchanged; strong bonus boosts target; clear restores. */
+            if (tstt_set_hotwords(m, "zzzzz", 5.0f) != 0 ||
+                tstt_transcribe(m, audio, 16000, t_hw, sizeof t_hw) < 0 || strcmp(t_b, t_hw) ||
+                tstt_set_hotwords(m, "ab, cde", 0.0f) != 0 ||
+                tstt_transcribe(m, audio, 16000, t_hw, sizeof t_hw) < 0 || strcmp(t_b, t_hw)) {
+                printf("FAIL: neutral hotwords altered output\n");
+                failures++;
+            }
+            if (entry(img, "vocab") >= 0 && rd32(img + 12 + 9 * 4) == 7) { /* tiny test vocab: ab, cde, as, cs */
+                const char *cands[] = {"ab", "cde", "as", "cs"};
+                const char *tgt = NULL;
+                for (int ci = 0; ci < 4; ci++)
+                    if (!strstr(t_b, cands[ci])) { tgt = cands[ci]; break; }
+                if (tgt) {
+                    if (tstt_set_hotwords(m, tgt, 50.0f) != 0 ||
+                        tstt_transcribe(m, audio, 16000, t_hw, sizeof t_hw) < 0 || !strstr(t_hw, tgt)) {
+                        printf("FAIL: hotword '%s' not boosted (base='%s' hw='%s')\n", tgt, t_b, t_hw);
+                        failures++;
+                    }
+                }
+            }
+            if (tstt_set_hotwords(m, NULL, 0.0f) != 0 ||
+                tstt_transcribe(m, audio, 16000, t_hw, sizeof t_hw) < 0 || strcmp(t_b, t_hw) ||
+                tstt_set_beam(m, 1) != 0 ||
+                tstt_transcribe(m, audio, 16000, t_g2, sizeof t_g2) < 0 || strcmp(t_g1, t_g2)) {
+                printf("FAIL: clearing hotwords or restoring greedy failed\n");
+                failures++;
+            }
+        }
         if (entry(img, "whisper.cfg") >= 0) { /* languages, tasks, long audio (chunked), caller-provided arena */
             const int bad = tstt_set_language(m, "ja") || tstt_set_language(m, "xx") != -1 || tstt_set_language(m, "english") != -1 ||
                             tstt_set_task(m, "translate") || tstt_set_task(m, "sing") != -1 || tstt_set_task(m, NULL) || tstt_set_language(m, "auto");

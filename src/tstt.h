@@ -96,6 +96,20 @@ int tstt_set_language(tstt_model *m, const char *lang);
 int tstt_set_mode(tstt_model *m, const char *mode);
 int tstt_set_task(tstt_model *m, const char *task);
 
+/* Maximum CTC prefix beam width accepted by tstt_set_beam. */
+#define TSTT_MAX_BEAM 32
+
+/* CTC prefix beam width (default 1 = greedy). Values in 2..TSTT_MAX_BEAM enable arena-backed CTC prefix beam search
+ * (zero heap allocations during transcribe; sized by tstt_state_arena_bytes); 1 restores the greedy path.
+ * Returns 0 on success, -1 on NULL model, out-of-range width, or width > 1 on a non-CTC decoding path. */
+int tstt_set_beam(tstt_model *m, int width);
+
+/* Optional CTC hotword biasing (comma- or newline-separated UTF-8 entries). Compiles a compact flat trie once on
+ * the model (read-only during transcribe). Applied when beam width > 1 via potential shaping: non-matching words
+ * receive zero bias and exact word matches receive +bonus. Pass NULL or an empty string to clear.
+ * Returns 0 on success, -1 on NULL model, negative/non-finite bonus, or non-empty hotwords on a non-CTC path. */
+int tstt_set_hotwords(tstt_model *m, const char *words, float bonus);
+
 /* Debug: if set, intermediate activations are written as raw float32 files into this directory
  * (mel.f32 [T][80], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */
 void tstt_set_dump_dir(tstt_model *m, const char *dir);

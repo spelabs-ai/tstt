@@ -1663,6 +1663,12 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
 }
 
 int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap) {
+    /* The cap applies here even when the model chunks internally (Cohere, Whisper), so that the limit of this call does
+     * not depend on the model; tstt_transcribe_chunked itself has no cap. */
+    if (n_samples > TSTT_MAX_SAMPLES) {
+        if (out && out_cap) out[0] = 0;
+        return -1;
+    }
 #ifdef TSTT_COHERE
     if (m && m->cohere && n_samples > 35 * 16000)
         return tstt_transcribe_chunked(m, audio, n_samples, 30.0f, out, out_cap);
@@ -1735,9 +1741,10 @@ static size_t join_texts(const tstt_model *m, const tstt_state *st, char *const 
 
 int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap) {
     if (out && out_cap) out[0] = 0;
-    if (!m || !m->def || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) || (!out && out_cap))
-        return -1;
-    if (max_chunk_s <= 0.f) {
+    /* No TSTT_MAX_SAMPLES cap on the whole input: each window is at most max_chunk_s, so memory and compute grow linearly
+     * with length. The cap still applies to each window (below), since a window is one tstt_transcribe_state call. */
+    if (!m || !m->def || n_samples < 0 || (!audio && n_samples > 0) || (!out && out_cap)) return -1;
+    if (!(max_chunk_s > 0.f)) { /* also NaN */
         max_chunk_s = 20.0f;
 #ifdef TSTT_COHERE
         if (m->cohere) max_chunk_s = 30.0f;
@@ -1747,6 +1754,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
 #endif
     }
     if (max_chunk_s < 2.0f) max_chunk_s = 2.0f;
+    if (max_chunk_s > (float)(TSTT_MAX_SAMPLES / 16000)) max_chunk_s = (float)(TSTT_MAX_SAMPLES / 16000);
 #ifdef TSTT_COHERE
     if (m->cohere && max_chunk_s > (float)COHERE_MAX_CLIP_S) max_chunk_s = (float)COHERE_MAX_CLIP_S;
 #endif

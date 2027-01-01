@@ -179,7 +179,8 @@ A model object must not be used from two threads at once; load one per caller th
   Cohere v3), NaN/Inf samples, or out of memory. Audio shorter than about 30 ms gives an empty transcript.
 - **Long audio.** Encoder attention is O(T²). Use `tstt_transcribe_chunked` (or `--chunk` in the CLI) to split long
   recordings on low-energy pauses (default 30 s for Cohere and Whisper, 20 s for NeMo) and run chunks in parallel when threads are
-  available (Whisper: see above).
+  available (Whisper: see above). It applies the `TSTT_MAX_SAMPLES` cap only to each window, not to the whole input, so memory and compute grow
+  linearly with length.
 
 ## Load options
 

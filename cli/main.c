@@ -43,7 +43,8 @@ static double now(void) {
 }
 
 static double total_audio = 0, total_compute = 0;
-static char text[1 << 16];
+static char *text = NULL; /* transcript buffer, grown to fit each file (see run) */
+static size_t text_cap = 0;
 static int use_chunk = 0;
 static float chunk_s = 0.0f; /* 0 = model default (20 s Conformer, 30 s Cohere / Whisper) */
 
@@ -51,9 +52,28 @@ static int run(tstt_model *m, const char *id, const char *path) {
     float *a = NULL;
     int n = 0;
     if (tstt_read_wav(path, &a, &n) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
+    if (!use_chunk && n > TSTT_MAX_SAMPLES) {
+        fprintf(stderr, "%s: longer than 1 hour, the limit without --chunk; pass --chunk\n", path);
+        free(a);
+        return 1;
+    }
+    /* Room for 1 byte per 25 samples (640 bytes per second of audio, many times any real speech rate). A transcript
+     * that fills the buffer may have been cut, so grow it and transcribe again. */
+    size_t want = (size_t)n / 25 + (1 << 16);
     double t0 = now();
-    int r = use_chunk ? tstt_transcribe_chunked(m, a, n, chunk_s, text, sizeof text)
-                      : tstt_transcribe(m, a, n, text, sizeof text);
+    int r = -1;
+    for (;;) {
+        if (want > text_cap) {
+            char *nt = (char *)realloc(text, want);
+            if (!nt) { r = -1; break; }
+            text = nt;
+            text_cap = want;
+        }
+        r = use_chunk ? tstt_transcribe_chunked(m, a, n, chunk_s, text, text_cap)
+                      : tstt_transcribe(m, a, n, text, text_cap);
+        if (r < 0 || (size_t)r + 16 < text_cap) break;
+        want = text_cap * 2;
+    }
     total_compute += now() - t0;
     if (r < 0) fprintf(stderr, "%s: transcription failed (invalid samples or out of memory)\n", path);
     total_audio += n / 16000.0;
@@ -132,5 +152,6 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[tstt] session heap: work arena %.2f MiB, position cache %.2f MiB (up to %d frames)\n", arena / 1048576.0,
             pcache / 1048576.0, pframes);
     tstt_free(m);
+    free(text);
     return err;
 }

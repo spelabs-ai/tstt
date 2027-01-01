@@ -45,8 +45,9 @@ tstt_model *tstt_load_from_memory(const void *buf, size_t size);
 tstt_model *tstt_load_from_memory_ex(const void *buf, size_t size, int flags);
 void tstt_free(tstt_model *m);
 
-/* Maximum input length accepted by tstt_transcribe (1 hour). Attention is O(T^2), so for long recordings prefer
- * tstt_transcribe_chunked() which keeps memory and compute linear in audio length. */
+/* Maximum input length accepted by tstt_transcribe and tstt_transcribe_state (1 hour). Attention is O(T^2), so for long
+ * recordings prefer tstt_transcribe_chunked(), which keeps memory and compute linear in audio length and applies this
+ * cap only to each window, not to the whole input. */
 #define TSTT_MAX_SAMPLES (16000 * 3600)
 
 /* Transcribe 16 kHz mono float samples in [-1, 1]. Writes a NUL-terminated UTF-8 transcript (lowercase English for
@@ -59,7 +60,10 @@ int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out,
 
 /* Long-audio chunked transcription: splits audio at low-energy pauses into windows of up to max_chunk_s seconds
  * (if <= 0: 20 s, or 30 s for Cohere and Whisper models), transcribes windows concurrently across the model's thread pool on one shared immutable
- * model, and joins transcripts in exact chronological order (deterministic across any thread count). */
+ * model, and joins transcripts in exact chronological order (deterministic across any thread count). Returns as
+ * tstt_transcribe, except that n_samples may exceed TSTT_MAX_SAMPLES (up to INT_MAX, about 37 hours; max_chunk_s is
+ * capped at 1 hour). A transcript longer than out_cap - 1 bytes is cut at a UTF-8 character boundary, so size out to
+ * the audio (the CLI allows 1 byte per 25 samples). */
 int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap);
 
 /* Per-session mutable state (work arena, quantization scratch, optional position cache, thread pool).

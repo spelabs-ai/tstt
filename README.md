@@ -358,8 +358,8 @@ The details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Offline, not streaming.** All models see the whole utterance (full-context attention). The live demo re-decodes the
   current utterance, which is cheap but not true streaming.
 - **Long recordings:** encoder attention cost grows with the square of the length, and Cohere single calls are capped
-  at 35 s (`tstt_transcribe` accepts up to one hour for NeMo models). Pass `--chunk` (or call `tstt_transcribe_chunked`)
-  to split long files on low-energy pauses (default 30 s for Cohere, 20 s for NeMo).
+  at 35 s (`tstt_transcribe` accepts up to one hour). Pass `--chunk` (or call `tstt_transcribe_chunked`) to split long
+  files on low-energy pauses (default 30 s for Cohere, 20 s for NeMo); chunked transcription has no one-hour limit.
 - **16 kHz WAV input only;** there is no resampler in the engine (use `ffmpeg` or `afconvert`).
 - **Languages and audio quality:** Tiny and Accurate are English only; Cohere Transcribe 2 Nano supports 14 languages.
   Accuracy is lower on noisy, accented or telephone audio than on clean read speech.

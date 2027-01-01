@@ -124,12 +124,13 @@ static unsigned long long rs = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s model.tstt [--random N] [--tmp DIR]\n", argv[0]); return 2; }
-    int nrandom = 200;
+    if (argc < 2) { fprintf(stderr, "usage: %s model.tstt [--random N] [--tmp DIR] [--long]\n", argv[0]); return 2; }
+    int nrandom = 200, long_audio = 0;
     const char *tmp = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--random") && i + 1 < argc) nrandom = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tmp") && i + 1 < argc) tmp = argv[++i];
+        else if (!strcmp(argv[i], "--long")) long_audio = 1;
     }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 2; }
@@ -163,6 +164,25 @@ int main(int argc, char **argv) {
         free(z);
         if (tstt_transcribe(m, audio, -1, text, sizeof text) != -1) { printf("FAIL: n < 0 not rejected\n"); failures++; }
         if (tstt_transcribe(m, audio, TSTT_MAX_SAMPLES + 1, text, sizeof text) != -1) { printf("FAIL: n > max not rejected\n"); failures++; }
+        if (long_audio) { /* over an hour: tstt_transcribe refuses it, tstt_transcribe_chunked takes it (230 MB, slow) */
+            const int nl = TSTT_MAX_SAMPLES + 16000;
+            float *l = malloc(sizeof(float) * (size_t)nl);
+            if (!l) return 2;
+            for (int i = 0; i < nl; i++) l[i] = audio[i % 16000];
+            if (tstt_transcribe(m, l, nl, text, sizeof text) != -1) { printf("FAIL: over an hour not rejected unchunked\n"); failures++; }
+            if (tstt_transcribe_chunked(m, l, nl, 0.f, text, sizeof text) < 0) { printf("FAIL: over an hour, chunked\n"); failures++; }
+            char t1[sizeof text]; /* the parallel path (2 threads) must give the same transcript as the serial one */
+            memcpy(t1, text, sizeof text);
+            tstt_set_threads(m, 2);
+            if (tstt_transcribe_chunked(m, l, nl, 0.f, text, sizeof text) < 0 || strcmp(t1, text)) {
+                printf("FAIL: over an hour, chunked, 2 threads\n"); failures++;
+            }
+            tstt_set_threads(m, 1);
+            /* NaN chunk length: the default window (a window over the 1 hour cap is clamped to it, not tested here: one
+             * 1-hour window is quadratic and takes minutes under ASan) */
+            if (tstt_transcribe_chunked(m, l, nl, NAN, text, sizeof text) < 0) { printf("FAIL: NaN chunk length\n"); failures++; }
+            free(l);
+        }
         if (tstt_transcribe(NULL, audio, 16000, text, sizeof text) != -1) { printf("FAIL: NULL model not rejected\n"); failures++; }
         if (tstt_transcribe(m, NULL, 16000, text, sizeof text) != -1) { printf("FAIL: NULL audio not rejected\n"); failures++; }
         char small[3];

@@ -34,6 +34,15 @@ for tq in $TINY_LIST; do
     if run build/asan/test_loader "$T/$tq.tstt" --random 400 --tmp "$T/tmp"; then grep -E "^(PASS|FAIL)" "$T/out.txt" | sed "s|^|$tq: |"
     else echo "FAIL $tq"; grep -E "FAIL" "$T/out.txt"; fail=1; fi
 done
+# over an hour of audio: refused by tstt_transcribe, taken by tstt_transcribe_chunked (one CTC model, plus Cohere and
+# Whisper, whose tstt_transcribe chunks internally; about 230 MB and some seconds each, so not on every model)
+LONG_LIST="tiny.q8"
+[ "$has_cohere" -eq 1 ] && LONG_LIST="$LONG_LIST tinycohere.q8"
+[ "$has_whisper" -eq 1 ] && LONG_LIST="$LONG_LIST tinywhisper.q8"
+for tq in $LONG_LIST; do
+    if run build/asan/test_loader "$T/$tq.tstt" --random 0 --long; then echo "long audio $tq: PASS"
+    else echo "FAIL long audio $tq"; grep -E "FAIL" "$T/out.txt"; fail=1; fi
+done
 for q in ctc_small.q8:300 ctc_small.q4gptq:100 ctc_small.f32:60 tiny.q8:300 accurate.q8:100; do
     m=models/${q%%:*}.tstt
     if [ -f "$m" ]; then
